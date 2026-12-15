@@ -37,6 +37,7 @@ import com.google.devtools.build.lib.analysis.config.CoreOptions;
 import com.google.devtools.build.lib.analysis.config.FragmentOptions;
 import com.google.devtools.build.lib.analysis.test.TestConfiguration;
 import com.google.devtools.build.lib.cmdline.Label;
+import com.google.devtools.build.lib.cmdline.LabelConstants;
 import com.google.devtools.build.lib.concurrent.safeexecutor.SafeExecutor;
 import com.google.devtools.build.lib.concurrent.safeexecutor.SafeFutures;
 import com.google.devtools.build.lib.events.Event;
@@ -64,6 +65,7 @@ import com.google.devtools.build.lib.skyframe.serialization.analysis.ClientId.Sn
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCacheManager.AnalysisDeps;
 import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.util.DetailedExitCode;
+import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.Root.RootCodecDependencies;
 import com.google.devtools.common.options.OptionDefinition;
@@ -307,12 +309,18 @@ public final class RemoteAnalysisCacheFactory {
 
   @VisibleForTesting
   static RootCodecDependencies createRootCodecDependencies(BlazeDirectories directories) {
+    Path externalReposRoot =
+        directories.isBlaze()
+            ? null
+            : directories.getOutputBase().getRelative(LabelConstants.EXTERNAL_REPOSITORY_LOCATION);
     return new RootCodecDependencies(
         ImmutableList.of(
-            Root.fromPath(directories.getWorkspace()), Root.fromPath(directories.getExecRoot())));
+            Root.fromPath(directories.getWorkspace()), Root.fromPath(directories.getExecRoot())),
+        externalReposRoot);
   }
 
-  private static ObjectCodecs initAnalysisObjectCodecs(
+  @VisibleForTesting
+  static ObjectCodecs initAnalysisObjectCodecs(
       ObjectCodecRegistry registry,
       RuleClassProvider ruleClassProvider,
       SkyframeExecutor skyframeExecutor,
