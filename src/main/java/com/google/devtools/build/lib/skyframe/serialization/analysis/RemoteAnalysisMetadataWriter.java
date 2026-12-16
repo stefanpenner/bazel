@@ -28,4 +28,12 @@ public interface RemoteAnalysisMetadataWriter {
       Collection<String> targets,
       Collection<String> configFlags)
       throws IOException, InterruptedException;
+
+  /**
+   * Returns true if a failed or rejected metadata/segment publication should fail the Bazel
+   * command rather than only logging a warning.
+   */
+  default boolean failBuildOnWriteFailure() {
+    return false;
+  }
 }

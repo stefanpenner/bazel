@@ -28,7 +28,13 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.stream.Stream;
 import java.util.zip.CRC32;
 import org.junit.Rule;
 import org.junit.Test;
@@ -273,6 +279,602 @@ public final class LocalDiskFingerprintValueStoreTest {
     assertThat(selected.snapshotDigest()).isEqualTo(snapshot);
     assertThat(selected.evaluatingVersion())
         .isEqualTo(LocalSkycacheWorkspaceState.evaluatingVersionFromSnapshotDigest(snapshot));
+  }
+
+  @Test
+  public void readOnlyStore_servesPopulatedAndEmptyReadOnlyDirectoriesWithoutWrites()
+      throws Exception {
+    Path baseDir = tempFolder.newFolder("ro_base").toPath();
+    Path emptyBaseDir = tempFolder.newFolder("ro_empty_base").toPath();
+    KeyBytesProvider chunkKey = key("base-chunk");
+    byte[] chunkVal = "immutable-merged-payload".getBytes(UTF_8);
+    KeyBytesProvider invKey = key("base-inv");
+    byte[] invVal = "immutable-invalidation-node".getBytes(UTF_8);
+    String snap = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    try (LocalDiskFingerprintValueStore primer = new LocalDiskFingerprintValueStore(baseDir)) {
+      assertThat(primer.put(chunkKey, chunkVal).get()).isTrue();
+      assertThat(primer.scopedInvalidationStore(snap, false).put(invKey, invVal).get()).isTrue();
+      primer.flushAllSegments();
+    }
+
+    setReadOnlyRecursive(baseDir, true);
+    setReadOnlyRecursive(emptyBaseDir, true);
+    try {
+      // Populated read-only base dir: reads succeed, writes/flushes fail closed.
+      try (LocalDiskFingerprintValueStore ro = LocalDiskFingerprintValueStore.openReadOnly(baseDir)) {
+        assertThat(ro.isReadOnly()).isTrue();
+        assertThat(ro.get(chunkKey).get()).isEqualTo(chunkVal);
+        FingerprintValueStore inv = ro.scopedInvalidationStore(snap, true);
+        assertThat(inv.get(invKey).get()).isEqualTo(invVal);
+        assertThat(ro.scopedInvalidationStore("dddddddddddddddddddddddddddddddd", true).get(invKey).get())
+            .isNull();
+        ExecutionException putEx =
+            assertThrows(ExecutionException.class, () -> ro.put(key("k2"), chunkVal).get());
+        assertThat(putEx).hasCauseThat().isInstanceOf(IOException.class);
+        ExecutionException invPutEx =
+            assertThrows(ExecutionException.class, () -> inv.put(key("k3"), invVal).get());
+        assertThat(invPutEx).hasCauseThat().isInstanceOf(IOException.class);
+        assertThrows(IOException.class, ro::flushAllSegments);
+      }
+
+      // Empty read-only base dir (no v4/ directory at all): opens cleanly with zero writes.
+      try (LocalDiskFingerprintValueStore emptyRo =
+          LocalDiskFingerprintValueStore.openReadOnly(emptyBaseDir)) {
+        assertThat(emptyRo.getRawBytesOrNull(chunkKey.toBytes())).isNull();
+        assertThat(emptyRo.scopedInvalidationStore(snap, true).get(invKey).get()).isNull();
+      }
+      assertThat(Files.exists(emptyBaseDir.resolve("v4"))).isFalse();
+
+      // Non-existent base dir also opens cleanly in read-only mode without creating directories.
+      Path nonexistent = emptyBaseDir.resolve("never_created");
+      try (LocalDiskFingerprintValueStore missingRo =
+          LocalDiskFingerprintValueStore.openReadOnly(nonexistent)) {
+        assertThat(missingRo.getRawBytesOrNull(chunkKey.toBytes())).isNull();
+      }
+      assertThat(Files.exists(nonexistent)).isFalse();
+    } finally {
+      setReadOnlyRecursive(baseDir, false);
+      setReadOnlyRecursive(emptyBaseDir, false);
+    }
+  }
+
+  @Test
+  public void layeredStore_readsBaseDeduplicatesWritesAndDetectsCrossLayerConflicts()
+      throws Exception {
+    Path baseDir = tempFolder.newFolder("layered_base").toPath();
+    Path localDir = tempFolder.newFolder("layered_local").toPath();
+    KeyBytesProvider baseKey = key("shared-base-key");
+    byte[] baseVal = "from-merged-main".getBytes(UTF_8);
+    KeyBytesProvider deltaKey = key("pr-delta-key");
+    byte[] deltaVal = "from-pr-worktree".getBytes(UTF_8);
+    KeyBytesProvider conflictKey = key("cross-layer-conflict-key");
+    String snap = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    try (LocalDiskFingerprintValueStore basePrimer = new LocalDiskFingerprintValueStore(baseDir)) {
+      assertThat(basePrimer.put(baseKey, baseVal).get()).isTrue();
+      assertThat(basePrimer.put(conflictKey, "base-version".getBytes(UTF_8)).get()).isTrue();
+      assertThat(
+              basePrimer
+                  .scopedInvalidationStore(snap, false)
+                  .put(key("inv-base"), "inv-val".getBytes(UTF_8))
+                  .get())
+          .isTrue();
+      basePrimer.flushAllSegments();
+    }
+
+    // Reject aliasing baseDir == localDir.
+    assertThrows(IOException.class, () -> LocalDiskFingerprintValueStore.openLayered(baseDir, baseDir));
+
+    setReadOnlyRecursive(baseDir, true);
+    try {
+      LocalDiskFingerprintValueStore layered =
+          LocalDiskFingerprintValueStore.openLayered(baseDir, localDir);
+      try {
+        // 1. Reads from read-only base layer transparently.
+        assertThat(layered.get(baseKey).get()).isEqualTo(baseVal);
+        assertThat(layered.scopedInvalidationStore(snap, true).get(key("inv-base")).get())
+            .isEqualTo("inv-val".getBytes(UTF_8));
+        // Reading base invalidation namespace must NOT create an empty dir in localDir/v4/inv.
+        assertThat(Files.exists(localDir.resolve("v4/inv").resolve(snap))).isFalse();
+
+        // 2. Writing an identical entry already present in baseDir deduplicates (no write to local).
+        assertThat(layered.put(baseKey, baseVal).get()).isFalse();
+        layered.flushAllSegments();
+        try (Stream<Path> localSegs = Files.list(localDir.resolve("v4/chunks"))) {
+          assertThat(localSegs.toList()).isEmpty();
+        }
+
+        // 3. Writing conflicting bytes for a baseDir key fails closed.
+        ExecutionException conflictEx =
+            assertThrows(
+                ExecutionException.class,
+                () -> layered.put(baseKey, "tampered-value".getBytes(UTF_8)).get());
+        assertThat(conflictEx).hasCauseThat().isInstanceOf(IOException.class);
+
+        // 4. Novel delta writes go ONLY into localDir and are readable through the layered store.
+        assertThat(layered.put(deltaKey, deltaVal).get()).isTrue();
+        layered.flushAllSegments();
+        assertThat(layered.get(deltaKey).get()).isEqualTo(deltaVal);
+        assertThat(layered.get(baseKey).get()).isEqualTo(baseVal);
+        assertThat(layered.openSegmentHandleCountForTesting()).isGreaterThan(1);
+      } finally {
+        layered.close();
+      }
+      assertThat(layered.openSegmentHandleCountForTesting()).isEqualTo(0);
+
+      // 5. Independent conflicting entry already present in localDir fails closed on layered read.
+      try (LocalDiskFingerprintValueStore independentLocal =
+          new LocalDiskFingerprintValueStore(localDir)) {
+        assertThat(independentLocal.put(conflictKey, "local-different".getBytes(UTF_8)).get())
+            .isTrue();
+        independentLocal.flushAllSegments();
+      }
+      try (LocalDiskFingerprintValueStore layeredCheck =
+          LocalDiskFingerprintValueStore.openLayered(baseDir, localDir)) {
+        assertThrows(IOException.class, () -> layeredCheck.get(conflictKey));
+        ExecutionException putEx =
+            assertThrows(
+                ExecutionException.class,
+                () -> layeredCheck.put(conflictKey, "base-version".getBytes(UTF_8)).get());
+        assertThat(putEx).hasCauseThat().isInstanceOf(IOException.class);
+      }
+    } finally {
+      setReadOnlyRecursive(baseDir, false);
+    }
+  }
+
+  @Test
+  public void layeredMetadata_readsReadOnlyBaseAndSelectsBestBaselineAcrossLayers()
+      throws Exception {
+    Path baseRoot = tempFolder.newFolder("meta_base").toPath().resolve("v4");
+    Path localRoot = tempFolder.newFolder("meta_local").toPath().resolve("v4");
+    String extHash = "3333333333333333333333333333333333333333333333333333333333333333";
+    String mergedCommit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    String branchCommit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    LocalSkycacheMetadataStore baseWriter = new LocalSkycacheMetadataStore(baseRoot);
+    String baseSnap =
+        LocalSkycacheWorkspaceState.computeSnapshotDigest(mergedCommit, "", extHash, null);
+    baseWriter.setCurrentUploadContext(
+        new UploadContext(baseSnap, mergedCommit, "", extHash, true, "", () -> true));
+    assertThat(
+            baseWriter.addTopLevelTargets(
+                "inv-base",
+                LocalSkycacheWorkspaceState.evaluatingVersionFromSnapshotDigest(baseSnap),
+                "cfg-hash",
+                false,
+                "bazel-9",
+                ImmutableList.of("//..."),
+                ImmutableList.of()))
+        .isTrue();
+
+    LocalSkycacheMetadataStore localWriter = new LocalSkycacheMetadataStore(localRoot);
+    String localSnap =
+        LocalSkycacheWorkspaceState.computeSnapshotDigest(branchCommit, "", extHash, null);
+    localWriter.setCurrentUploadContext(
+        new UploadContext(localSnap, branchCommit, "", extHash, true, "", () -> true));
+    assertThat(
+            localWriter.addTopLevelTargets(
+                "inv-local",
+                LocalSkycacheWorkspaceState.evaluatingVersionFromSnapshotDigest(localSnap),
+                "cfg-hash",
+                false,
+                "bazel-9",
+                ImmutableList.of("//app:all"),
+                ImmutableList.of()))
+        .isTrue();
+
+    setReadOnlyRecursive(baseRoot.getParent(), true);
+    try {
+      LocalSkycacheMetadataStore roBase = LocalSkycacheMetadataStore.openReadOnly(baseRoot);
+      assertThrows(
+          IOException.class,
+          () ->
+              roBase.addTopLevelTargets(
+                  "inv-fail", 1L, "cfg-hash", false, "bazel-9", ImmutableList.of(), ImmutableList.of()));
+
+      List<BaselineRecord> combined = new ArrayList<>();
+      combined.addAll(localWriter.listBaselines());
+      combined.addAll(roBase.listBaselines());
+      assertThat(combined).hasSize(2);
+
+      // Explicit request for mergedCommit selects base layer's baseline.
+      BaselineRecord explicitBase =
+          LocalSkycacheMetadataStore.selectBestBaseline(
+              combined, "bazel-9", "cfg-hash", extHash, "", false, branchCommit, mergedCommit, null);
+      assertThat(explicitBase).isNotNull();
+      assertThat(explicitBase.baseCommitSha()).isEqualTo(mergedCommit);
+
+      // Exact HEAD match for branchCommit selects local layer's baseline.
+      BaselineRecord headLocal =
+          LocalSkycacheMetadataStore.selectBestBaseline(
+              combined, "bazel-9", "cfg-hash", extHash, "", false, branchCommit, "", null);
+      assertThat(headLocal).isNotNull();
+      assertThat(headLocal.baseCommitSha()).isEqualTo(branchCommit);
+
+      // Read-only metadata store over missing directory returns empty cleanly.
+      LocalSkycacheMetadataStore roMissing =
+          LocalSkycacheMetadataStore.openReadOnly(baseRoot.resolve("nonexistent"));
+      assertThat(roMissing.listBaselines()).isEmpty();
+    } finally {
+      setReadOnlyRecursive(baseRoot.getParent(), false);
+    }
+  }
+
+  @Test
+  public void layeredStore_rejectsNestedRootsAndSymlinkedWritableNamespaces() throws Exception {
+    Path baseDir = tempFolder.newFolder("iso_base").toPath();
+    try (LocalDiskFingerprintValueStore primer = new LocalDiskFingerprintValueStore(baseDir)) {
+      primer.flushAllSegments();
+    }
+
+    // 1. Nested roots in both directions (including nonexistent descendants).
+    assertThrows(
+        IOException.class,
+        () -> LocalDiskFingerprintValueStore.openLayered(baseDir, baseDir.resolve("delta")));
+    assertThrows(
+        IOException.class,
+        () -> LocalDiskFingerprintValueStore.openLayered(baseDir.resolve("v4"), baseDir));
+
+    // 2. Symlinked local/v4 -> base/v4 rejected before any writes.
+    Path symLocal1 = tempFolder.newFolder("iso_sym1").toPath();
+    Files.createSymbolicLink(symLocal1.resolve("v4"), baseDir.resolve("v4"));
+    assertThrows(
+        IOException.class, () -> LocalDiskFingerprintValueStore.openLayered(baseDir, symLocal1));
+
+    // 3. Symlinked local/v4/tmp -> base/v4/tmp rejected.
+    Path symLocal2 = tempFolder.newFolder("iso_sym2").toPath();
+    Files.createDirectories(symLocal2.resolve("v4"));
+    Files.createSymbolicLink(symLocal2.resolve("v4/tmp"), baseDir.resolve("v4/tmp"));
+    assertThrows(
+        IOException.class, () -> LocalDiskFingerprintValueStore.openLayered(baseDir, symLocal2));
+
+    // 4. Symlinked local/v4/metadata -> base/v4/metadata rejected by metadata store.
+    Path symLocal3 = tempFolder.newFolder("iso_sym3").toPath();
+    try (LocalDiskFingerprintValueStore localStore =
+        LocalDiskFingerprintValueStore.openLayered(baseDir, symLocal3)) {
+      Files.createSymbolicLink(
+          localStore.getV2Root().resolve("metadata"), baseDir.resolve("v4/metadata"));
+      assertThrows(
+          IOException.class,
+          () ->
+              new LocalSkycacheMetadataStore(
+                  localStore.getV2Root(), localStore.getCanonicalCacheDir(), baseDir));
+
+      // 5. Snapshot-scoped symlink local/v4/inv/<snap> -> base/v4/inv rejected BEFORE staging!
+      String snap = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+      Files.createSymbolicLink(
+          localStore.getV2Root().resolve("inv").resolve(snap), baseDir.resolve("v4/inv"));
+      FingerprintValueStore inv = localStore.scopedInvalidationStore(snap, false);
+      ExecutionException symPutEx =
+          assertThrows(
+              ExecutionException.class,
+              () -> inv.put(key("inv-sym"), "payload".getBytes(UTF_8)).get());
+      assertThat(symPutEx).hasCauseThat().isInstanceOf(IOException.class);
+      localStore.abortAllStaging();
+
+      // 6. Post-open symlink replacement of local/v4/chunks -> base/v4/chunks rejected on
+      // validateWritableDirectories() and flush.
+      Path chunksPath = localStore.getV2Root().resolve("chunks");
+      Files.delete(chunksPath);
+      Files.createSymbolicLink(chunksPath, baseDir.resolve("v4/chunks"));
+      assertThrows(IOException.class, localStore::validateWritableDirectories);
+    }
+  }
+
+  @Test
+  public void layeredStore_deltaManifestRequiresMatchingBaseStoreIdAndDetectsBaseReplacement()
+      throws Exception {
+    Path baseA = tempFolder.newFolder("gen_base_a").toPath();
+    Path baseB = tempFolder.newFolder("gen_base_b").toPath();
+    Path localDir = tempFolder.newFolder("gen_local").toPath();
+    String extHash = "4444444444444444444444444444444444444444444444444444444444444444";
+    String commitA = "1111111111111111111111111111111111111111";
+    String commitBranch = "2222222222222222222222222222222222222222";
+
+    String storeIdA;
+    String storeIdB;
+    ImmutableList<String> baseASegments;
+    try (LocalDiskFingerprintValueStore sA = new LocalDiskFingerprintValueStore(baseA);
+        LocalDiskFingerprintValueStore sB = new LocalDiskFingerprintValueStore(baseB)) {
+      assertThat(sA.put(key("base-a-chunk"), "chunk-a".getBytes(UTF_8)).get()).isTrue();
+      sA.flushAllSegments();
+      storeIdA = sA.getStoreId();
+      storeIdB = sB.getStoreId();
+      baseASegments = sA.getLoadedChunkSegmentNames();
+      assertThat(storeIdA).isNotEmpty();
+      assertThat(storeIdB).isNotEmpty();
+      assertThat(storeIdA).isNotEqualTo(storeIdB);
+      assertThat(baseASegments).hasSize(1);
+    }
+
+    // Publish a delta manifest in localDir bound to baseA's store.id + loaded chunk segments.
+    try (LocalDiskFingerprintValueStore layered =
+        LocalDiskFingerprintValueStore.openLayered(baseA, localDir)) {
+      assertThat(layered.deduplicatesAgainstBase()).isTrue();
+      assertThat(layered.getBaseStoreId()).isEqualTo(storeIdA);
+      assertThat(layered.getBaseLoadedChunkSegmentNames()).containsExactlyElementsIn(baseASegments);
+      LocalSkycacheMetadataStore localMeta =
+          new LocalSkycacheMetadataStore(
+              layered.getV2Root(), layered.getCanonicalCacheDir(), baseA);
+      String snapBranch =
+          LocalSkycacheWorkspaceState.computeSnapshotDigest(commitBranch, "", extHash, null);
+      localMeta.setCurrentUploadContext(
+          new UploadContext(
+              snapBranch,
+              commitBranch,
+              "",
+              extHash,
+              true,
+              "",
+              storeIdA,
+              layered::getBaseLoadedChunkSegmentNames,
+              () -> true));
+      assertThat(
+              localMeta.addTopLevelTargets(
+                  "inv-delta",
+                  LocalSkycacheWorkspaceState.evaluatingVersionFromSnapshotDigest(snapBranch),
+                  "cfg-hash",
+                  false,
+                  "bazel-9",
+                  ImmutableList.of("//app:all"),
+                  ImmutableList.of()))
+          .isTrue();
+
+      List<BaselineRecord> localRecs = localMeta.listBaselines();
+      assertThat(localRecs).hasSize(1);
+      assertThat(localRecs.get(0).requiredBaseStoreId()).isEqualTo(storeIdA);
+      assertThat(localRecs.get(0).requiredBaseChunkSegments())
+          .containsExactlyElementsIn(baseASegments);
+
+      // Compatible when baseA has exact segments or a superset (append-only growth).
+      assertThat(
+              LocalSkycacheMetadataStore.selectBestBaseline(
+                  localRecs,
+                  "bazel-9",
+                  "cfg-hash",
+                  extHash,
+                  "",
+                  false,
+                  commitBranch,
+                  "",
+                  null,
+                  storeIdA,
+                  baseASegments))
+          .isNotNull();
+      assertThat(
+              LocalSkycacheMetadataStore.selectBestBaseline(
+                  localRecs,
+                  "bazel-9",
+                  "cfg-hash",
+                  extHash,
+                  "",
+                  false,
+                  commitBranch,
+                  "",
+                  null,
+                  storeIdA,
+                  ImmutableList.of(baseASegments.get(0), "seg-newer.pack")))
+          .isNotNull();
+      // Rejected when rolled back to an older snapshot of the SAME store.id missing the segment.
+      assertThat(
+              LocalSkycacheMetadataStore.selectBestBaseline(
+                  localRecs,
+                  "bazel-9",
+                  "cfg-hash",
+                  extHash,
+                  "",
+                  false,
+                  commitBranch,
+                  "",
+                  null,
+                  storeIdA,
+                  ImmutableList.of("seg-older.pack")))
+          .isNull();
+      // Rejected when base rotates to baseB or when base_dir is omitted ("").
+      assertThat(
+              LocalSkycacheMetadataStore.selectBestBaseline(
+                  localRecs,
+                  "bazel-9",
+                  "cfg-hash",
+                  extHash,
+                  "",
+                  false,
+                  commitBranch,
+                  "",
+                  null,
+                  storeIdB,
+                  baseASegments))
+          .isNull();
+      assertThat(
+              LocalSkycacheMetadataStore.selectBestBaseline(
+                  localRecs,
+                  "bazel-9",
+                  "cfg-hash",
+                  extHash,
+                  "",
+                  false,
+                  commitBranch,
+                  "",
+                  null,
+                  "",
+                  ImmutableList.of()))
+          .isNull();
+    }
+
+    // Verify DirIdentity detects in-place directory replacement at the exact same pathname.
+    Path slot = tempFolder.getRoot().toPath().resolve("rolling_base_slot");
+    Files.move(baseA, slot);
+    LocalDiskFingerprintValueStore.DirIdentity id1 =
+        LocalDiskFingerprintValueStore.inspectDirIdentity(slot);
+    Files.move(slot, tempFolder.getRoot().toPath().resolve("old_base_a"));
+    Files.move(baseB, slot);
+    LocalDiskFingerprintValueStore.DirIdentity id2 =
+        LocalDiskFingerprintValueStore.inspectDirIdentity(slot);
+    assertThat(id1.canonicalPath()).isEqualTo(id2.canonicalPath());
+    assertThat(id1).isNotEqualTo(id2);
+    assertThat(id1.storeId()).isEqualTo(storeIdA);
+    assertThat(id2.storeId()).isEqualTo(storeIdB);
+
+    // Verify in-place rollback of a segment within the SAME persistent layered store (same root,
+    // v4 inode, and store.id) drops the vanished segment on refreshChunks() and rejects the delta!
+    Path rollbackBase = tempFolder.newFolder("rollback_base").toPath();
+    Path rollbackLocal = tempFolder.newFolder("rollback_local").toPath();
+    String seg1;
+    String seg2;
+    String rollbackBaseId;
+    try (LocalDiskFingerprintValueStore baseW = new LocalDiskFingerprintValueStore(rollbackBase)) {
+      rollbackBaseId = baseW.getStoreId();
+      assertThat(baseW.put(key("rb-k1"), "rb-v1".getBytes(UTF_8)).get()).isTrue();
+      baseW.flushAllSegments();
+      seg1 = baseW.getLoadedChunkSegmentNames().get(0);
+      assertThat(baseW.put(key("rb-k2"), "rb-v2".getBytes(UTF_8)).get()).isTrue();
+      baseW.flushAllSegments();
+      seg2 =
+          baseW.getLoadedChunkSegmentNames().stream()
+              .filter(s -> !s.equals(seg1))
+              .findFirst()
+              .orElseThrow();
+    }
+    try (LocalDiskFingerprintValueStore persistentLayered =
+        LocalDiskFingerprintValueStore.openLayered(rollbackBase, rollbackLocal)) {
+      assertThat(persistentLayered.getBaseLoadedChunkSegmentNames()).containsExactly(seg1, seg2);
+      LocalSkycacheMetadataStore rbMeta =
+          new LocalSkycacheMetadataStore(
+              persistentLayered.getV2Root(),
+              persistentLayered.getCanonicalCacheDir(),
+              rollbackBase);
+      String snapRb =
+          LocalSkycacheWorkspaceState.computeSnapshotDigest(commitBranch, "", extHash, null);
+      rbMeta.setCurrentUploadContext(
+          new UploadContext(
+              snapRb,
+              commitBranch,
+              "",
+              extHash,
+              true,
+              "",
+              rollbackBaseId,
+              persistentLayered::getBaseLoadedChunkSegmentNames,
+              () -> true));
+      assertThat(
+              rbMeta.addTopLevelTargets(
+                  "inv-rb",
+                  LocalSkycacheWorkspaceState.evaluatingVersionFromSnapshotDigest(snapRb),
+                  "cfg-hash",
+                  false,
+                  "bazel-9",
+                  ImmutableList.of("//app:all"),
+                  ImmutableList.of()))
+          .isTrue();
+
+      // Roll back seg2 in-place while preserving rollbackBase's dir inode, v4 inode, and store.id!
+      Files.delete(rollbackBase.resolve("v4/chunks").resolve(seg2));
+      persistentLayered.refreshChunks();
+      assertThat(persistentLayered.getBaseLoadedChunkSegmentNames()).containsExactly(seg1);
+      assertThat(persistentLayered.getRawBytesOrNull(key("rb-k2").toBytes())).isNull();
+      assertThat(persistentLayered.get(key("rb-k1")).get()).isEqualTo("rb-v1".getBytes(UTF_8));
+      assertThat(
+              LocalSkycacheMetadataStore.selectBestBaseline(
+                  rbMeta.listBaselines(),
+                  "bazel-9",
+                  "cfg-hash",
+                  extHash,
+                  "",
+                  false,
+                  commitBranch,
+                  "",
+                  null,
+                  persistentLayered.getBaseStoreId(),
+                  persistentLayered.getBaseLoadedChunkSegmentNames()))
+          .isNull();
+    }
+  }
+
+  @Test
+  public void layeredStore_stagedLocalWriteBlocksConflictingBaseDeduplication() throws Exception {
+    Path baseDir = tempFolder.newFolder("race_base").toPath();
+    Path localDir = tempFolder.newFolder("race_local").toPath();
+    KeyBytesProvider k = key("staged-vs-base-key");
+
+    // Initialize baseDir with store.id (empty chunks initially).
+    try (LocalDiskFingerprintValueStore initBase = new LocalDiskFingerprintValueStore(baseDir)) {
+      initBase.flushAllSegments();
+    }
+
+    try (LocalDiskFingerprintValueStore layered =
+            LocalDiskFingerprintValueStore.openLayered(baseDir, localDir);
+        LocalDiskFingerprintValueStore externalBaseWriter =
+            new LocalDiskFingerprintValueStore(baseDir)) {
+      // 1. Local stages K -> A while base lacks K.
+      assertThat(layered.put(k, "value-A".getBytes(UTF_8)).get()).isTrue();
+      // 2. External writer publishes K -> B into baseDir and layered refreshes base.
+      assertThat(externalBaseWriter.put(k, "value-B".getBytes(UTF_8)).get()).isTrue();
+      externalBaseWriter.flushAllSegments();
+      layered.refreshChunks();
+      // 3. Another put(K, B) MUST fail closed against local's staged K -> A rather than
+      // deduplicating against base's K -> B.
+      ExecutionException ex =
+          assertThrows(
+              ExecutionException.class, () -> layered.put(k, "value-B".getBytes(UTF_8)).get());
+      assertThat(ex).hasCauseThat().isInstanceOf(IOException.class);
+    }
+  }
+
+  @Test
+  public void layeredStore_legacyBaseWithoutStoreIdEnforcesConflictsWithoutDeduplicating()
+      throws Exception {
+    Path legacyBase = tempFolder.newFolder("legacy_base").toPath();
+    Path localDir = tempFolder.newFolder("legacy_local").toPath();
+    KeyBytesProvider k = key("legacy-key");
+    byte[] val = "legacy-val".getBytes(UTF_8);
+
+    try (LocalDiskFingerprintValueStore primer = new LocalDiskFingerprintValueStore(legacyBase)) {
+      assertThat(primer.put(k, val).get()).isTrue();
+      primer.flushAllSegments();
+    }
+    // Remove store.id to simulate a pre-store.id legacy base directory.
+    Files.delete(legacyBase.resolve("v4").resolve(LocalDiskFingerprintValueStore.STORE_ID_FILENAME));
+
+    try (LocalDiskFingerprintValueStore layered =
+        LocalDiskFingerprintValueStore.openLayered(legacyBase, localDir)) {
+      assertThat(layered.deduplicatesAgainstBase()).isFalse();
+      // Conflicting write against legacy base MUST still fail closed.
+      ExecutionException conflictEx =
+          assertThrows(
+              ExecutionException.class, () -> layered.put(k, "conflict!".getBytes(UTF_8)).get());
+      assertThat(conflictEx).hasCauseThat().isInstanceOf(IOException.class);
+      // Matching write writes a self-contained copy into localDir instead of deduplicating.
+      assertThat(layered.put(k, val).get()).isTrue();
+      layered.flushAllSegments();
+      try (Stream<Path> localSegs = Files.list(localDir.resolve("v4/chunks"))) {
+        assertThat(localSegs.toList()).hasSize(1);
+      }
+    }
+  }
+
+  private static void setReadOnlyRecursive(Path root, boolean readOnly) throws IOException {
+    Set<PosixFilePermission> dirPerms =
+        PosixFilePermissions.fromString(readOnly ? "r-xr-xr-x" : "rwxr-xr-x");
+    Set<PosixFilePermission> filePerms =
+        PosixFilePermissions.fromString(readOnly ? "r--r--r--" : "rw-r--r--");
+    List<Path> paths;
+    try (Stream<Path> walk = Files.walk(root)) {
+      paths = walk.toList();
+    }
+    if (readOnly) {
+      // Lock children before parent directories.
+      for (int i = paths.size() - 1; i >= 0; i--) {
+        Path p = paths.get(i);
+        Files.setPosixFilePermissions(p, Files.isDirectory(p) ? dirPerms : filePerms);
+      }
+    } else {
+      // Unlock parent directories before children.
+      for (Path p : paths) {
+        Files.setPosixFilePermissions(p, Files.isDirectory(p) ? dirPerms : filePerms);
+      }
+    }
   }
 
   private static KeyBytesProvider key(String text) {

@@ -18,6 +18,8 @@ import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.devtools.build.lib.skyframe.serialization.WriteStatuses.immediateFailedWriteStatus;
 import static com.google.devtools.build.lib.skyframe.serialization.WriteStatuses.immediateWriteStatus;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
+
 import com.google.common.collect.ImmutableList;
 import com.google.common.hash.Hashing;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -31,12 +33,15 @@ import java.nio.channels.ClosedChannelException;
 import java.nio.channels.FileChannel;
 import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -71,6 +76,18 @@ import javax.annotation.Nullable;
 public final class LocalDiskFingerprintValueStore implements FingerprintValueStore, Closeable {
 
   static final String FORMAT_VERSION_DIR = "v4";
+  static final String STORE_ID_FILENAME = "store.id";
+
+  /**
+   * Snapshot of a store directory's canonical path, filesystem identity (inode/device key), and
+   * immutable {@code v4/store.id} token. Detects both symlink switches and in-place directory
+   * replacements at the same pathname across commands on a persistent Bazel server.
+   */
+  record DirIdentity(
+      Path canonicalPath,
+      @Nullable Object dirFileKey,
+      @Nullable Object v4FileKey,
+      String storeId) {}
 
   private static final int SEGMENT_MAGIC = 0x534B5934; // "SKY4"
   private static final int FOOTER_BYTES = 20; // indexOffset(8) + entryCount(4) + indexCrc32(4) + magic(4)
@@ -80,8 +97,13 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   private static final int MAX_VALUE_BYTES = 256 * 1024 * 1024; // 256 MiB per value
   private static final int MAX_ZERO_PROGRESS_ATTEMPTS = 8;
 
+  private final Path canonicalCacheDir;
   private final Path storeRoot;
-  private final Path tmpDir;
+  private final Path chunksDir;
+  private final String storeId;
+  @Nullable private final Path tmpDir;
+  private final boolean readOnly;
+  @Nullable private final LocalDiskFingerprintValueStore baseStore;
   private final SegmentNamespace chunksNamespace;
   private final Path invBaseDir;
   private final ConcurrentHashMap<String, SegmentNamespace> invNamespaces =
@@ -98,24 +120,344 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   private final AtomicLong setBatches = new AtomicLong();
 
   public LocalDiskFingerprintValueStore(Path cacheDir) throws IOException {
-    this.storeRoot = cacheDir.resolve(FORMAT_VERSION_DIR);
-    Path chunksDir = storeRoot.resolve("chunks");
+    this(cacheDir, /* readOnly= */ false, /* baseStore= */ null);
+  }
+
+  /**
+   * Opens a strictly read-only store over {@code baseDir}. Never creates directories or writes any
+   * files under {@code baseDir} (safe for read-only filesystem mounts such as Firecracker block
+   * devices or {@code chmod a-w} shared merged layers).
+   */
+  public static LocalDiskFingerprintValueStore openReadOnly(Path baseDir) throws IOException {
+    return new LocalDiskFingerprintValueStore(baseDir, /* readOnly= */ true, /* baseStore= */ null);
+  }
+
+  /**
+   * Opens a single-layer or two-layer store combining an optional strictly read-only {@code
+   * baseDir} beneath an optional writable {@code localDir}.
+   */
+  public static LocalDiskFingerprintValueStore openLayered(
+      @Nullable Path baseDir, @Nullable Path localDir) throws IOException {
+    if (baseDir == null && localDir == null) {
+      throw new IllegalArgumentException("At least one of baseDir or localDir must be set");
+    }
+    if (localDir == null) {
+      return openReadOnly(baseDir);
+    }
+    if (baseDir == null) {
+      return new LocalDiskFingerprintValueStore(localDir);
+    }
+    Path realBase = resolveDeepestRealPath(baseDir);
+    Path realLocal = resolveDeepestRealPath(localDir);
+    validateDisjointTrees(realBase, realLocal);
+    LocalDiskFingerprintValueStore base = openReadOnly(realBase);
+    try {
+      return new LocalDiskFingerprintValueStore(realLocal, /* readOnly= */ false, base);
+    } catch (IOException | RuntimeException e) {
+      base.close();
+      throw e;
+    }
+  }
+
+  private LocalDiskFingerprintValueStore(
+      Path cacheDir, boolean readOnly, @Nullable LocalDiskFingerprintValueStore baseStore)
+      throws IOException {
+    this.canonicalCacheDir = resolveDeepestRealPath(cacheDir);
+    if (readOnly && Files.exists(canonicalCacheDir) && !Files.isDirectory(canonicalCacheDir)) {
+      throw new IOException(
+          "Read-only local analysis cache path is not a directory: " + canonicalCacheDir);
+    }
+    this.readOnly = readOnly;
+    this.baseStore = baseStore;
+    this.storeRoot = canonicalCacheDir.resolve(FORMAT_VERSION_DIR);
+    this.chunksDir = storeRoot.resolve("chunks");
     this.invBaseDir = storeRoot.resolve("inv");
-    this.tmpDir = storeRoot.resolve("tmp");
-    Files.createDirectories(chunksDir);
-    Files.createDirectories(invBaseDir);
-    Files.createDirectories(tmpDir);
-    this.chunksNamespace = new SegmentNamespace(chunksDir, tmpDir);
-    this.chunksNamespace.refresh();
+    if (readOnly) {
+      this.tmpDir = null;
+      this.storeId = readStoreIdOrEmpty(storeRoot);
+      this.chunksNamespace =
+          new SegmentNamespace(
+              chunksDir, /* tmpDir= */ null, /* readOnly= */ true, null, null);
+    } else {
+      Path baseReal = baseStore != null ? baseStore.canonicalCacheDir : null;
+      if (baseReal != null) {
+        validateDisjointTrees(baseReal, canonicalCacheDir);
+      }
+      this.tmpDir = storeRoot.resolve("tmp");
+      ensureWritableContainedDirectory(canonicalCacheDir, canonicalCacheDir, baseReal);
+      ensureWritableContainedDirectory(storeRoot, canonicalCacheDir, baseReal);
+      ensureWritableContainedDirectory(chunksDir, canonicalCacheDir, baseReal);
+      ensureWritableContainedDirectory(invBaseDir, canonicalCacheDir, baseReal);
+      ensureWritableContainedDirectory(tmpDir, canonicalCacheDir, baseReal);
+      this.storeId = ensureStoreId(storeRoot, tmpDir);
+      this.chunksNamespace =
+          new SegmentNamespace(
+              chunksDir, tmpDir, /* readOnly= */ false, canonicalCacheDir, baseReal);
+    }
+    try {
+      this.chunksNamespace.refresh();
+    } catch (IOException | RuntimeException e) {
+      this.chunksNamespace.close();
+      throw e;
+    }
+  }
+
+  /**
+   * Resolves the deepest existing ancestor via {@link Path#toRealPath} and re-appends any
+   * nonexistent trailing components, ensuring containment checks work accurately for nonexistent
+   * paths and symlinked parents.
+   */
+  static Path resolveDeepestRealPath(Path rawPath) throws IOException {
+    Path normalized = rawPath.toAbsolutePath().normalize();
+    Path cursor = normalized;
+    List<Path> tail = new ArrayList<>();
+    while (cursor != null && !Files.exists(cursor)) {
+      Path name = cursor.getFileName();
+      if (name != null) {
+        tail.add(name);
+      }
+      cursor = cursor.getParent();
+    }
+    if (cursor == null) {
+      return normalized;
+    }
+    Path resolved = cursor.toRealPath();
+    for (int i = tail.size() - 1; i >= 0; i--) {
+      resolved = resolved.resolve(tail.get(i));
+    }
+    return resolved.normalize();
+  }
+
+  /** Rejects identical or nested roots in either direction ({@code local} in {@code base} or vice versa). */
+  static void validateDisjointTrees(Path realBase, Path realLocal) throws IOException {
+    if (realLocal.startsWith(realBase) || realBase.startsWith(realLocal)) {
+      throw new IOException(
+          "Local analysis cache base_dir ("
+              + realBase
+              + ") and local_dir ("
+              + realLocal
+              + ") must be disjoint non-overlapping directories");
+    }
+    if (Files.exists(realBase)
+        && Files.exists(realLocal)
+        && Files.isSameFile(realBase, realLocal)) {
+      throw new IOException(
+          "Local analysis cache base_dir and local_dir resolve to the same directory: " + realLocal);
+    }
+  }
+
+  /**
+   * Validates that {@code target} (and every path component between {@code expectedRoot} and {@code
+   * target}) contains no symbolic links, resolves inside {@code expectedRoot}, and is disjoint from
+   * {@code forbiddenBase}, without creating {@code target} on disk.
+   */
+  static void validateWritablePathNoCreate(
+      Path target, Path expectedRoot, @Nullable Path forbiddenBase) throws IOException {
+    if (Files.isSymbolicLink(target)) {
+      throw new IOException(
+          "Writable local analysis cache directory must not be a symbolic link: " + target);
+    }
+    if (!target.equals(expectedRoot)) {
+      Path rel = expectedRoot.relativize(target);
+      Path cur = expectedRoot;
+      for (Path part : rel) {
+        cur = cur.resolve(part);
+        if (Files.isSymbolicLink(cur)) {
+          throw new IOException(
+              "Writable local analysis cache component must not be a symbolic link: " + cur);
+        }
+      }
+    }
+    Path preResolved = resolveDeepestRealPath(target);
+    Path expectedReal = resolveDeepestRealPath(expectedRoot);
+    if (!preResolved.startsWith(expectedReal)) {
+      throw new IOException(
+          "Writable local analysis cache path escaped root ("
+              + preResolved
+              + " outside "
+              + expectedReal
+              + ")");
+    }
+    if (forbiddenBase != null) {
+      validateDisjointTrees(resolveDeepestRealPath(forbiddenBase), preResolved);
+    }
+    if (Files.exists(target) && !Files.isDirectory(target)) {
+      throw new IOException("Local analysis cache path is not a directory: " + target);
+    }
+  }
+
+  /**
+   * Ensures {@code target} is not a symlink (and has no symlinked components below {@code
+   * expectedRoot}), creates it if needed, and verifies its canonical real path stays contained
+   * within {@code expectedRoot} and disjoint from {@code forbiddenBase}.
+   */
+  static void ensureWritableContainedDirectory(
+      Path target, Path expectedRoot, @Nullable Path forbiddenBase) throws IOException {
+    validateWritablePathNoCreate(target, expectedRoot, forbiddenBase);
+    Files.createDirectories(target);
+    Path actualReal = target.toRealPath();
+    Path expectedReal = expectedRoot.toRealPath();
+    if (!actualReal.startsWith(expectedReal)) {
+      throw new IOException(
+          "Writable local analysis cache directory escaped root ("
+              + actualReal
+              + " outside "
+              + expectedReal
+              + ")");
+    }
+    if (forbiddenBase != null) {
+      Path realForbidden = resolveDeepestRealPath(forbiddenBase);
+      validateDisjointTrees(realForbidden, actualReal);
+    }
+  }
+
+  static DirIdentity inspectDirIdentity(Path rawDir) throws IOException {
+    Path canonical = resolveDeepestRealPath(rawDir);
+    Object dirKey = readFileKeyOrNull(canonical);
+    Path v4 = canonical.resolve(FORMAT_VERSION_DIR);
+    Object v4Key = readFileKeyOrNull(v4);
+    String id = readStoreIdOrEmpty(v4);
+    return new DirIdentity(canonical, dirKey, v4Key, id);
+  }
+
+  @Nullable
+  private static Object readFileKeyOrNull(Path p) {
+    if (!Files.exists(p)) {
+      return null;
+    }
+    try {
+      return Files.readAttributes(p, BasicFileAttributes.class).fileKey();
+    } catch (IOException ignored) {
+      return null;
+    }
+  }
+
+  static String readStoreIdOrEmpty(Path v4Root) {
+    Path idFile = v4Root.resolve(STORE_ID_FILENAME);
+    if (!Files.isRegularFile(idFile)) {
+      return "";
+    }
+    try {
+      return Files.readString(idFile, UTF_8).trim();
+    } catch (IOException ignored) {
+      return "";
+    }
+  }
+
+  private static String ensureStoreId(Path v4Root, Path tmpDir) throws IOException {
+    Path idFile = v4Root.resolve(STORE_ID_FILENAME);
+    if (Files.isSymbolicLink(idFile)) {
+      throw new IOException("Local analysis cache store.id must not be a symbolic link: " + idFile);
+    }
+    if (Files.isRegularFile(idFile)) {
+      String existing = Files.readString(idFile, UTF_8).trim();
+      if (!existing.isEmpty()) {
+        return existing;
+      }
+    }
+    String generated = UUID.randomUUID().toString();
+    Path tmp = tmpDir.resolve("store-id." + UUID.randomUUID() + ".tmp");
+    try {
+      byte[] bytes = (generated + "\n").getBytes(UTF_8);
+      try (FileChannel ch =
+          FileChannel.open(tmp, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+        ByteBuffer buf = ByteBuffer.wrap(bytes);
+        while (buf.hasRemaining()) {
+          ch.write(buf);
+        }
+        ch.force(/* metaData= */ true);
+      }
+      try {
+        Files.createLink(idFile, tmp);
+        return generated;
+      } catch (FileAlreadyExistsException raced) {
+        String existing = Files.readString(idFile, UTF_8).trim();
+        if (!existing.isEmpty()) {
+          return existing;
+        }
+        throw new IOException("Corrupt empty store.id at " + idFile);
+      }
+    } finally {
+      try {
+        Files.deleteIfExists(tmp);
+      } catch (IOException ignored) {
+      }
+    }
+  }
+
+  boolean isReadOnly() {
+    return readOnly;
+  }
+
+  Path getCanonicalCacheDir() {
+    return canonicalCacheDir;
   }
 
   Path getV2Root() {
     return storeRoot;
   }
 
+  String getStoreId() {
+    return storeId;
+  }
+
+  /**
+   * Returns the immutable {@code v4/store.id} of the attached read-only base store if present and
+   * non-empty, or {@code ""} when standalone or when the base store has no {@code store.id}.
+   */
+  String getBaseStoreId() {
+    return baseStore != null ? baseStore.storeId : "";
+  }
+
+  /**
+   * Returns true iff writes into this store's {@code chunks} namespace deduplicate against an
+   * attached read-only base store. Deduplication is only enabled when the base store carries an
+   * immutable {@code store.id} so published delta manifests can bind strictly to that base
+   * generation and segment set.
+   */
+  boolean deduplicatesAgainstBase() {
+    return baseStore != null && !baseStore.storeId.isEmpty();
+  }
+
+  /**
+   * Returns a sorted immutable snapshot of the segment filenames currently loaded in the {@code
+   * chunks} namespace (used to bind delta manifests to the exact base chunk segments they may
+   * depend on).
+   */
+  ImmutableList<String> getLoadedChunkSegmentNames() {
+    return chunksNamespace.getLoadedSegmentNamesSorted();
+  }
+
+  /** Returns the base store's loaded chunk segment names, or empty if no base store is attached. */
+  ImmutableList<String> getBaseLoadedChunkSegmentNames() {
+    return baseStore != null ? baseStore.getLoadedChunkSegmentNames() : ImmutableList.of();
+  }
+
+  /**
+   * Revalidates that all writable directories of this store remain symlink-free, contained within
+   * {@code canonicalCacheDir}, and disjoint from any attached {@code baseStore}. Called on
+   * persistent-server store reuse so post-open symlink replacements cannot bypass isolation.
+   */
+  void validateWritableDirectories() throws IOException {
+    if (readOnly) {
+      return;
+    }
+    Path baseReal = baseStore != null ? baseStore.canonicalCacheDir : null;
+    ensureWritableContainedDirectory(canonicalCacheDir, canonicalCacheDir, baseReal);
+    ensureWritableContainedDirectory(storeRoot, canonicalCacheDir, baseReal);
+    ensureWritableContainedDirectory(chunksDir, canonicalCacheDir, baseReal);
+    ensureWritableContainedDirectory(invBaseDir, canonicalCacheDir, baseReal);
+    if (tmpDir != null) {
+      ensureWritableContainedDirectory(tmpDir, canonicalCacheDir, baseReal);
+    }
+  }
+
   /** Refreshes newly published immutable segments in the shared {@code chunks} namespace. */
   void refreshChunks() throws IOException {
     ensureOpen();
+    if (baseStore != null) {
+      baseStore.refreshChunks();
+    }
     chunksNamespace.refresh();
   }
 
@@ -125,6 +467,9 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
    * become visible or persist into later flushes.
    */
   void abortAllStaging() {
+    if (readOnly) {
+      return;
+    }
     chunksNamespace.abortStaging();
     for (SegmentNamespace ns : invNamespaces.values()) {
       ns.abortStaging();
@@ -138,6 +483,9 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
    */
   void flushAllSegments() throws IOException {
     ensureOpen();
+    if (readOnly) {
+      throw new IOException("Cannot flush segments on a read-only local analysis cache store");
+    }
     chunksNamespace.flushStagedSegment();
     for (SegmentNamespace ns : invNamespaces.values()) {
       ns.flushStagedSegment();
@@ -154,6 +502,9 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       ns.close();
     }
     invNamespaces.clear();
+    if (baseStore != null) {
+      baseStore.close();
+    }
   }
 
   // Note: FingerprintValueStore#shutdown() is invoked per-command by BuildTool for stats/cleanup,
@@ -190,13 +541,22 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
 
   @Override
   public WriteStatus put(KeyBytesProvider fingerprint, byte[] serializedBytes) {
-    return putIntoNamespace(chunksNamespace, fingerprint.toBytes(), serializedBytes);
+    return putIntoNamespace(
+        chunksNamespace,
+        baseStore != null ? baseStore.chunksNamespace : null,
+        /* allowDedupFromBase= */ deduplicatesAgainstBase(),
+        fingerprint.toBytes(),
+        serializedBytes);
   }
 
   @Override
   public ListenableFuture<byte[]> get(KeyBytesProvider fingerprint) throws IOException {
     ensureOpen();
-    byte[] bytes = readFromNamespace(chunksNamespace, fingerprint.toBytes());
+    byte[] bytes =
+        readFromNamespace(
+            chunksNamespace,
+            baseStore != null ? baseStore.chunksNamespace : null,
+            fingerprint.toBytes());
     if (bytes == null) {
       return immediateFailedFuture(new MissingFingerprintValueException(fingerprint));
     }
@@ -207,28 +567,44 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   @Nullable
   public byte[] getRawBytesOrNull(byte[] rawKey) throws IOException {
     ensureOpen();
-    return readFromNamespace(chunksNamespace, rawKey);
+    return readFromNamespace(
+        chunksNamespace, baseStore != null ? baseStore.chunksNamespace : null, rawKey);
   }
 
   /**
    * Returns a snapshot-scoped {@link FingerprintValueStore} backed by {@code
-   * v4/inv/<snapshotDigest>/}. Only this specific namespace is refreshed on open.
+   * v4/inv/<snapshotDigest>/} across the active store and optional read-only base store. Only this
+   * specific namespace is refreshed on open.
    */
   public FingerprintValueStore scopedInvalidationStore(
       String snapshotDigest, boolean returnNullOnMissing) throws IOException {
     ensureOpen();
     SegmentNamespace ns = getOrOpenInvNamespace(snapshotDigest);
     ns.refresh();
+    SegmentNamespace baseNs = null;
+    if (baseStore != null) {
+      baseNs = baseStore.getOrOpenInvNamespace(snapshotDigest);
+      baseNs.refresh();
+    }
+    final SegmentNamespace finalBaseNs = baseNs;
     return new FingerprintValueStore() {
       @Override
       public WriteStatus put(KeyBytesProvider fingerprint, byte[] serializedBytes) {
-        return putIntoNamespace(ns, fingerprint.toBytes(), serializedBytes);
+        // Always verify cross-layer conflicts against baseNs, but keep snapshot invalidation DAGs
+        // self-contained in the upper layer so requiredBaseChunkSegments completely covers all
+        // cross-layer dependencies.
+        return putIntoNamespace(
+            ns,
+            finalBaseNs,
+            /* allowDedupFromBase= */ false,
+            fingerprint.toBytes(),
+            serializedBytes);
       }
 
       @Override
       public ListenableFuture<byte[]> get(KeyBytesProvider fingerprint) throws IOException {
         ensureOpen();
-        byte[] bytes = readFromNamespace(ns, fingerprint.toBytes());
+        byte[] bytes = readFromNamespace(ns, finalBaseNs, fingerprint.toBytes());
         if (bytes == null) {
           return returnNullOnMissing
               ? immediateFuture(null)
@@ -254,6 +630,9 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     for (SegmentNamespace ns : invNamespaces.values()) {
       total += ns.openSegmentHandleCount();
     }
+    if (baseStore != null) {
+      total += baseStore.openSegmentHandleCountForTesting();
+    }
     return total;
   }
 
@@ -267,26 +646,45 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     }
   }
 
-  private SegmentNamespace getOrOpenInvNamespace(String snapshotDigest) throws IOException {
+  private SegmentNamespace getOrOpenInvNamespace(String snapshotDigest) {
     SegmentNamespace existing = invNamespaces.get(snapshotDigest);
     if (existing != null) {
       return existing;
     }
     Path scopeDir = invBaseDir.resolve(snapshotDigest);
-    Files.createDirectories(scopeDir);
-    SegmentNamespace created = new SegmentNamespace(scopeDir, tmpDir);
+    Path baseReal = baseStore != null ? baseStore.canonicalCacheDir : null;
+    SegmentNamespace created =
+        new SegmentNamespace(
+            scopeDir,
+            tmpDir,
+            readOnly,
+            readOnly ? null : canonicalCacheDir,
+            readOnly ? null : baseReal);
     SegmentNamespace prev = invNamespaces.putIfAbsent(snapshotDigest, created);
     return prev != null ? prev : created;
   }
 
   private WriteStatus putIntoNamespace(
-      SegmentNamespace ns, byte[] keyBytes, byte[] serializedBytes) {
+      SegmentNamespace ns,
+      @Nullable SegmentNamespace baseNs,
+      boolean allowDedupFromBase,
+      byte[] keyBytes,
+      byte[] serializedBytes) {
     if (closed.get()) {
       return immediateFailedWriteStatus(new IOException("LocalDiskFingerprintValueStore is closed"));
     }
+    if (readOnly) {
+      return immediateFailedWriteStatus(
+          new IOException("Cannot write to read-only local analysis cache store"));
+    }
+    if (serializedBytes.length > MAX_VALUE_BYTES) {
+      return immediateFailedWriteStatus(
+          new IOException(
+              "Local analysis cache value exceeds max size (" + serializedBytes.length + " bytes)"));
+    }
     HashKey key = HashKey.of(keyBytes);
     try {
-      boolean wasNovel = ns.put(key, serializedBytes);
+      boolean wasNovel = ns.put(key, serializedBytes, baseNs, allowDedupFromBase);
       if (wasNovel) {
         keyBytesSent.addAndGet(keyBytes.length);
         valueBytesSent.addAndGet(serializedBytes.length);
@@ -300,16 +698,33 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   }
 
   @Nullable
-  private byte[] readFromNamespace(SegmentNamespace ns, byte[] rawKey) throws IOException {
+  private byte[] readFromNamespace(
+      SegmentNamespace ns, @Nullable SegmentNamespace baseNs, byte[] rawKey) throws IOException {
     getBatches.incrementAndGet();
-    byte[] bytes = ns.getOrNull(HashKey.of(rawKey));
-    if (bytes == null) {
-      entriesNotFound.incrementAndGet();
-      return null;
+    HashKey key = HashKey.of(rawKey);
+    byte[] bytes = ns.getOrNull(key);
+    if (bytes != null) {
+      if (baseNs != null && baseNs.containsCommittedKey(key)) {
+        byte[] baseBytes = baseNs.getOrNull(key);
+        if (baseBytes != null && !Arrays.equals(bytes, baseBytes)) {
+          throw new IOException(
+              "Cross-layer immutable local analysis cache conflict in " + ns.dirName());
+        }
+      }
+      valueBytesReceived.addAndGet(bytes.length);
+      entriesFound.incrementAndGet();
+      return bytes;
     }
-    valueBytesReceived.addAndGet(bytes.length);
-    entriesFound.incrementAndGet();
-    return bytes;
+    if (baseNs != null) {
+      byte[] baseBytes = baseNs.getOrNull(key);
+      if (baseBytes != null) {
+        valueBytesReceived.addAndGet(baseBytes.length);
+        entriesFound.incrementAndGet();
+        return baseBytes;
+      }
+    }
+    entriesNotFound.incrementAndGet();
+    return null;
   }
 
   private static int computeCrc32(byte[] data, int offset, int length) {
@@ -488,7 +903,10 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
    */
   private static final class SegmentNamespace implements Closeable {
     private final Path dir;
-    private final Path tmpDir;
+    @Nullable private final Path tmpDir;
+    private final boolean readOnly;
+    @Nullable private final Path expectedRoot;
+    @Nullable private final Path forbiddenBase;
     // Committed immutable entries only; never contains uncommitted staged entries!
     private final ConcurrentHashMap<HashKey, EntryLoc> committedIndex = new ConcurrentHashMap<>();
     private final Set<String> loadedSegmentNames = ConcurrentHashMap.newKeySet();
@@ -505,9 +923,64 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     private final List<StagedRecord> stagedRecords = new ArrayList<>();
     private final ConcurrentHashMap<HashKey, StagedRecord> stagedIndex = new ConcurrentHashMap<>();
 
-    SegmentNamespace(Path dir, Path tmpDir) {
+    SegmentNamespace(
+        Path dir,
+        @Nullable Path tmpDir,
+        boolean readOnly,
+        @Nullable Path expectedRoot,
+        @Nullable Path forbiddenBase) {
       this.dir = dir;
       this.tmpDir = tmpDir;
+      this.readOnly = readOnly;
+      this.expectedRoot = expectedRoot;
+      this.forbiddenBase = forbiddenBase;
+    }
+
+    ImmutableList<String> getLoadedSegmentNamesSorted() {
+      List<String> names = new ArrayList<>(loadedSegmentNames);
+      names.sort(String::compareTo);
+      return ImmutableList.copyOf(names);
+    }
+
+    String dirName() {
+      return dir.getFileName() != null ? dir.getFileName().toString() : dir.toString();
+    }
+
+    boolean containsCommittedKey(HashKey key) {
+      return committedIndex.containsKey(key);
+    }
+
+    void verifyCommittedEqualIfPresent(HashKey key, byte[] expectedBytes, int expectedCrc)
+        throws IOException {
+      EntryLoc existing = committedIndex.get(key);
+      if (existing != null) {
+        verifyCommittedEqual(key, existing, expectedBytes, expectedCrc);
+      }
+    }
+
+    /**
+     * Checks whether {@code key} already exists in this read-only base namespace. Returns {@code
+     * false} if absent, {@code true} if present with identical bytes, or throws {@link IOException}
+     * if present with conflicting bytes or marked conflicted.
+     */
+    boolean verifyAbsentOrEqual(HashKey key, byte[] expectedBytes, int expectedCrc)
+        throws IOException {
+      EntryLoc existing = committedIndex.get(key);
+      if (existing == null) {
+        return false;
+      }
+      if (existing.conflicted
+          || existing.valLen != expectedBytes.length
+          || existing.crc32 != expectedCrc) {
+        throw new IOException(
+            "Cross-layer immutable local analysis cache conflict in " + dirName());
+      }
+      byte[] actual = existing.handle.readPayload(existing.payloadOffset, existing.valLen);
+      if (!Arrays.equals(actual, expectedBytes)) {
+        throw new IOException(
+            "Cross-layer immutable local analysis cache payload conflict in " + dirName());
+      }
+      return true;
     }
 
     boolean hasAllocatedWriteBuffer() {
@@ -530,25 +1003,57 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       }
     }
 
-    /** Discovers and indexes any newly published immutable {@code seg-*.pack} files. */
+    /**
+     * Discovers and indexes any newly published immutable {@code seg-*.pack} files. If any
+     * previously loaded segment disappeared from disk (e.g. in-place base rollback or pruning on a
+     * persistent server), closes stale handles and reloads the live segment set from scratch so
+     * {@link #getLoadedSegmentNamesSorted()} and {@link #committedIndex} stay exact.
+     */
     void refresh() throws IOException {
       if (!Files.isDirectory(dir)) {
+        resetLoadedSegments();
         return;
       }
-      List<Path> newSegs = new ArrayList<>();
+      List<Path> allOnDisk = new ArrayList<>();
+      Set<String> onDiskNames = new HashSet<>();
       try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir, "seg-*.pack")) {
         for (Path p : stream) {
-          String name = p.getFileName().toString();
-          if (!loadedSegmentNames.contains(name)) {
-            newSegs.add(p);
-          }
+          allOnDisk.add(p);
+          onDiskNames.add(p.getFileName().toString());
         }
       } catch (DirectoryIteratorException e) {
         throw e.getCause();
       }
-      newSegs.sort(Path::compareTo);
-      for (Path segPath : newSegs) {
-        loadImmutableSegment(segPath);
+      allOnDisk.sort(Path::compareTo);
+      boolean segmentVanished;
+      synchronized (writeLock) {
+        segmentVanished = !onDiskNames.containsAll(loadedSegmentNames);
+      }
+      if (segmentVanished) {
+        resetLoadedSegments();
+        for (Path segPath : allOnDisk) {
+          loadImmutableSegment(segPath);
+        }
+        return;
+      }
+      for (Path segPath : allOnDisk) {
+        if (!loadedSegmentNames.contains(segPath.getFileName().toString())) {
+          loadImmutableSegment(segPath);
+        }
+      }
+    }
+
+    private void resetLoadedSegments() {
+      synchronized (writeLock) {
+        if (loadedSegmentNames.isEmpty() && openHandles.isEmpty() && committedIndex.isEmpty()) {
+          return;
+        }
+        for (SegmentHandle handle : openHandles) {
+          handle.close();
+        }
+        openHandles.clear();
+        committedIndex.clear();
+        loadedSegmentNames.clear();
       }
     }
 
@@ -680,7 +1185,15 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       return existing;
     }
 
-    boolean put(HashKey key, byte[] serializedBytes) throws IOException {
+    boolean put(
+        HashKey key,
+        byte[] serializedBytes,
+        @Nullable SegmentNamespace baseNs,
+        boolean allowDedupFromBase)
+        throws IOException {
+      if (readOnly) {
+        throw new IOException("Cannot write to read-only local analysis cache namespace " + dirName());
+      }
       if (serializedBytes.length > MAX_VALUE_BYTES) {
         throw new IOException(
             "Local analysis cache value exceeds max size (" + serializedBytes.length + " bytes)");
@@ -689,6 +1202,9 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       EntryLoc committed = committedIndex.get(key);
       if (committed != null) {
         verifyCommittedEqual(key, committed, serializedBytes, crc32);
+        if (baseNs != null) {
+          baseNs.verifyAbsentOrEqual(key, serializedBytes, crc32);
+        }
         return false;
       }
 
@@ -696,12 +1212,26 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
         committed = committedIndex.get(key);
         if (committed != null) {
           verifyCommittedEqual(key, committed, serializedBytes, crc32);
+          if (baseNs != null) {
+            baseNs.verifyAbsentOrEqual(key, serializedBytes, crc32);
+          }
           return false;
         }
         StagedRecord staged = stagedIndex.get(key);
         if (staged != null) {
           verifyStagedEqualLocked(staged, serializedBytes, crc32);
+          if (baseNs != null) {
+            baseNs.verifyAbsentOrEqual(key, serializedBytes, crc32);
+          }
           return false;
+        }
+        // Always verify cross-layer consistency against baseNs AFTER local committed and staged
+        // checks under writeLock. Only skip writing locally when deduplication is explicitly
+        // enabled (base carries an immutable store.id).
+        if (baseNs != null && baseNs.verifyAbsentOrEqual(key, serializedBytes, crc32)) {
+          if (allowDedupFromBase) {
+            return false;
+          }
         }
         try {
           ensureStagingOpenLocked();
@@ -771,10 +1301,18 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     }
 
     private void ensureStagingOpenLocked() throws IOException {
+      if (readOnly || tmpDir == null) {
+        throw new IOException("Cannot open staging segment on read-only namespace " + dirName());
+      }
       if (stagingChannel != null) {
         return;
       }
-      Files.createDirectories(tmpDir);
+      if (expectedRoot != null) {
+        validateWritablePathNoCreate(dir, expectedRoot, forbiddenBase);
+        ensureWritableContainedDirectory(tmpDir, expectedRoot, forbiddenBase);
+      } else {
+        Files.createDirectories(tmpDir);
+      }
       stagingPath = tmpDir.resolve("seg-" + UUID.randomUUID() + ".pack.tmp");
       stagingChannel =
           FileChannel.open(
@@ -855,7 +1393,12 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
 
           String finalName = "seg-" + UUID.randomUUID() + ".pack";
           Path finalPath = dir.resolve(finalName);
-          Files.createDirectories(dir);
+          if (expectedRoot != null) {
+            ensureWritableContainedDirectory(tmpDir, expectedRoot, forbiddenBase);
+            ensureWritableContainedDirectory(dir, expectedRoot, forbiddenBase);
+          } else {
+            Files.createDirectories(dir);
+          }
           Files.move(stagingPath, finalPath, StandardCopyOption.ATOMIC_MOVE);
           stagingPath = null;
 

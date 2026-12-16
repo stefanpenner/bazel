@@ -1262,9 +1262,10 @@ public class BuildTool {
   }
 
   private void tryWriteSkycacheMetadata(SkycacheWriterDepsProvider writerDeps)
-      throws InterruptedException {
+      throws InterruptedException, AbruptExitException {
     String message = "No local crash but the RPC failed in the backend";
     boolean success = false;
+    boolean failBuildOnWriteFailure = false;
     SkycacheMetadataParams skycacheMetadataParams =
         env.getBlazeWorkspace().remoteAnalysisCachingServicesSupplier().getSkycacheMetadataParams();
     if (skycacheMetadataParams == null) {
@@ -1278,6 +1279,7 @@ public class BuildTool {
       if (metadataWriter == null) {
         message = "MetadataAnalysisCacheWriterService is unavailable";
       } else {
+        failBuildOnWriteFailure = metadataWriter.failBuildOnWriteFailure();
         success =
             metadataWriter.addTopLevelTargets(
                 env.getCommandId().toString(),
@@ -1290,18 +1292,26 @@ public class BuildTool {
       }
     } catch (IOException e) {
       // To avoid build failures for a UX-enhancing feature, errors writing build metadata do not
-      // cause the build to fail. Instead, we log the error and rely on external monitoring to
-      // detect issues with metadata writes.
+      // cause the build to fail unless the writer opts into strict publication semantics.
       message = e.getMessage();
     }
     if (success) {
       env.getReporter().handle(Event.info("Skycache: Successfully wrote metadata to backend"));
     } else {
-      env.getReporter()
-          .handle(
-              Event.warn(
-                  "Skycache: Failed to write metadata to backend"
-                      + (message != null ? ": " + message : "")));
+      String detail =
+          "Skycache: Failed to write metadata to backend"
+              + (message != null ? ": " + message : "");
+      if (failBuildOnWriteFailure) {
+        throw new AbruptExitException(
+            DetailedExitCode.of(
+                FailureDetail.newBuilder()
+                    .setMessage(detail)
+                    .setRemoteAnalysisCaching(
+                        RemoteAnalysisCaching.newBuilder()
+                            .setCode(RemoteAnalysisCaching.Code.UPLOAD_FAILED))
+                    .build()));
+      }
+      env.getReporter().handle(Event.warn(detail));
     }
   }
 

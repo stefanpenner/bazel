@@ -70,7 +70,6 @@ final class LocalSkycacheAnalysisCacheClient implements RemoteAnalysisCacheClien
   private final FingerprintValueStore snapshotInvalidationStore;
   private final FileDependencyDeserializer deserializer;
   private final VersionedChangesValidator validator;
-  private final LocalSkycacheMetadataStore metadataStore;
   @Nullable private final BaselineRecord selectedBaseline;
   private final SafeExecutor executor;
   private final boolean hasNoWorkspaceChanges;
@@ -87,13 +86,11 @@ final class LocalSkycacheAnalysisCacheClient implements RemoteAnalysisCacheClien
       SafeExecutor executor,
       Fingerprinter fingerprinter,
       VersionedChanges versionedChanges,
-      LocalSkycacheMetadataStore metadataStore,
       @Nullable BaselineRecord selectedBaseline) {
     this.rootStore = rootStore;
     this.snapshotInvalidationStore = snapshotInvalidationStore;
     this.deserializer = new FileDependencyDeserializer(executor, fingerprinter);
     this.validator = new VersionedChangesValidator(executor, versionedChanges);
-    this.metadataStore = metadataStore;
     this.selectedBaseline = selectedBaseline;
     this.executor = executor;
     this.hasNoWorkspaceChanges = versionedChanges.isEmpty();
@@ -283,7 +280,7 @@ final class LocalSkycacheAnalysisCacheClient implements RemoteAnalysisCacheClien
       boolean useFakeStampData,
       String bazelVersion) {
     LookupTopLevelTargetsResult result =
-        metadataStore.verifySelectedBaseline(
+        LocalSkycacheMetadataStore.verifySelectedBaseline(
             selectedBaseline, evaluatingVersion, configurationHash, useFakeStampData, bazelVersion);
     lastMatchStatus.set(result.status());
     return result;

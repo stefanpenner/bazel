@@ -33,6 +33,7 @@ import com.google.devtools.build.lib.skyframe.serialization.FrontierNodeVersion;
 import com.google.devtools.build.lib.skyframe.serialization.InMemoryFingerprintValueStore;
 import com.google.devtools.build.lib.skyframe.serialization.SkycacheMetadataParams;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.ClientId.SnapshotClientId;
+import com.google.devtools.build.lib.skyframe.serialization.analysis.LocalDiskFingerprintValueStore.DirIdentity;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.LocalSkycacheMetadataStore.BaselineRecord;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.LocalSkycacheMetadataStore.UploadContext;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.LocalSkycacheWorkspaceState.GitContext;
@@ -44,13 +45,17 @@ import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.skyframe.IntVersion;
 import java.io.IOException;
+import java.nio.file.InvalidPathException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import javax.annotation.Nullable;
 
 /**
- * Format-v2 {@link RemoteAnalysisCachingServicesSupplier} powering OSS Local/Shared Skycache when
- * {@code --experimental_local_skycache_dir} is set, and falling back to the stock in-memory store
- * when unset.
+ * Format-v4 {@link RemoteAnalysisCachingServicesSupplier} powering OSS Local/Shared Skycache when
+ * {@code --experimental_local_skycache_dir} and/or {@code --experimental_local_skycache_base_dir}
+ * are set, and falling back to the stock in-memory store when neither is set.
  */
 public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachingServicesSupplier {
 
@@ -70,9 +75,11 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
   private static final ListenableFuture<FingerprintValueStore> FALLBACK_IN_MEMORY_STORE =
       immediateFuture(new InMemoryFingerprintValueStore());
 
-  @Nullable private java.nio.file.Path activeCacheDir;
+  @Nullable private DirIdentity activeBaseIdentity;
+  @Nullable private DirIdentity activeLocalIdentity;
   @Nullable private LocalDiskFingerprintValueStore diskStore;
-  @Nullable private LocalSkycacheMetadataStore metadataStore;
+  @Nullable private LocalSkycacheMetadataStore baseMetadataStore;
+  @Nullable private LocalSkycacheMetadataStore localMetadataStore;
   @Nullable private FingerprintValueStore activeInvalidationStore;
   @Nullable private LocalSkycacheAnalysisCacheClient analysisCacheClient;
   @Nullable private LocalSkycacheMetadataParams metadataParams;
@@ -87,27 +94,45 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
       boolean useFakeStampData,
       Fingerprinter fingerprinter)
       throws AbruptExitException {
-    String cacheDirStr = options.getLocalSkycacheDir();
-    if (cacheDirStr == null || cacheDirStr.isEmpty()) {
+    String baseDirStr = options.getLocalSkycacheBaseDir();
+    String localDirStr = options.getLocalSkycacheDir();
+    boolean hasBase = baseDirStr != null && !baseDirStr.isEmpty();
+    boolean hasLocal = localDirStr != null && !localDirStr.isEmpty();
+    if (!hasBase && !hasLocal) {
       clearLocalState();
       return null;
     }
 
-    java.nio.file.Path cacheDir = java.nio.file.Path.of(cacheDirStr).toAbsolutePath().normalize();
-    java.nio.file.Path workspaceRoot = java.nio.file.Path.of(env.getWorkspace().getPathString());
-    java.nio.file.Path outputBase =
-        env.getDirectories().getOutputBase() != null
-            ? java.nio.file.Path.of(env.getDirectories().getOutputBase().getPathString())
-            : null;
-    java.nio.file.Path execRoot =
-        env.getDirectories().getExecRootBase() != null
-            ? java.nio.file.Path.of(env.getDirectories().getExecRoot().getPathString())
-            : null;
-
     RemoteAnalysisCacheMode mode = options.getMode();
+    if (mode.isUploadEnabled() && !hasLocal) {
+      clearLocalState();
+      throw fail(
+          "Local Skycache upload requires --experimental_local_skycache_dir;"
+              + " --experimental_local_skycache_base_dir is strictly read-only.");
+    }
 
     try {
-      ensureStoreInitialized(cacheDir);
+      java.nio.file.Path rawBase = hasBase ? java.nio.file.Path.of(baseDirStr) : null;
+      java.nio.file.Path rawLocal = hasLocal ? java.nio.file.Path.of(localDirStr) : null;
+      DirIdentity baseIdentity =
+          rawBase != null ? LocalDiskFingerprintValueStore.inspectDirIdentity(rawBase) : null;
+      DirIdentity localIdentity =
+          rawLocal != null ? LocalDiskFingerprintValueStore.inspectDirIdentity(rawLocal) : null;
+      java.nio.file.Path baseDir = baseIdentity != null ? baseIdentity.canonicalPath() : null;
+      java.nio.file.Path localDir = localIdentity != null ? localIdentity.canonicalPath() : null;
+      java.nio.file.Path workspaceRoot = java.nio.file.Path.of(env.getWorkspace().getPathString());
+      java.nio.file.Path outputBase =
+          env.getDirectories().getOutputBase() != null
+              ? java.nio.file.Path.of(env.getDirectories().getOutputBase().getPathString())
+              : null;
+      java.nio.file.Path execRoot =
+          env.getDirectories().getExecRootBase() != null
+              ? java.nio.file.Path.of(env.getDirectories().getExecRoot().getPathString())
+              : null;
+
+      String describeDirs = describeDirs(baseDir, localDir);
+
+      ensureStoreInitialized(baseIdentity, localIdentity);
       diskStore.abortAllStaging();
       diskStore.resetStats();
 
@@ -167,6 +192,9 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
 
         final String expectedDirtyHash = dirtyStateHash;
         // C3: Post-build consistency check before publishing manifest.
+        String requiredBaseStoreId =
+            diskStore.deduplicatesAgainstBase() ? diskStore.getBaseStoreId() : "";
+        LocalDiskFingerprintValueStore activeStoreForUpload = diskStore;
         UploadContext uploadCtx =
             new UploadContext(
                 snapshotDigest,
@@ -175,6 +203,8 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
                 externalEnvHash,
                 clean,
                 dirtyStateHash == null ? "" : dirtyStateHash,
+                requiredBaseStoreId,
+                activeStoreForUpload::getBaseLoadedChunkSegmentNames,
                 () -> {
                   GitContext postGit =
                       LocalSkycacheWorkspaceState.inspectGitContext(workspaceRoot);
@@ -217,7 +247,7 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
                   diskStore.flushAllSegments();
                   return true;
                 });
-        metadataStore.setCurrentUploadContext(uploadCtx);
+        localMetadataStore.setCurrentUploadContext(uploadCtx);
 
         Root wsRoot = Root.fromPath(env.getDirectories().getWorkspace());
         env.setVersionGetter(new LocalSkycacheVersionGetter(wsRoot));
@@ -226,8 +256,8 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
             .handle(
                 Event.info(
                     String.format(
-                        "Local Skycache v2 upload: dir=%s baseline=%s%s snapshot=%s evalVersion=%d",
-                        cacheDir,
+                        "Local Skycache v2 upload: %s baseline=%s%s snapshot=%s evalVersion=%d",
+                        describeDirs,
                         headCommit.substring(0, Math.min(12, headCommit.length())),
                         clean ? " (clean)" : " (dirty-snapshot)",
                         snapshotDigest.substring(0, 12),
@@ -242,19 +272,42 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
                 COMMAND_EXECUTOR,
                 fingerprinter,
                 new VersionedChanges(ImmutableList.of()),
-                metadataStore,
                 /* selectedBaseline= */ null);
         return new PreparedSession(false, IntVersion.of(evalVersion), clientId);
       }
 
-      // Download mode: select the best compatible verified v2 baseline.
+      // Download mode: select the best compatible verified baseline across local + read-only base.
       WorkspaceDiff headDiff =
           LocalSkycacheWorkspaceState.computeDiffFromBaseline(
               workspaceRoot, headCommit, outputBase, execRoot);
       String currentDirtyHash = headDiff.isEmpty() ? null : headDiff.diffFingerprint();
 
-      BaselineRecord baseline =
-          metadataStore.selectBestBaseline(
+      List<BaselineRecord> allBaselines = new ArrayList<>();
+      if (localMetadataStore != null) {
+        allBaselines.addAll(localMetadataStore.listBaselines());
+      }
+      if (baseMetadataStore != null) {
+        // Base layer baselines must be standalone (never require a third lower layer).
+        for (BaselineRecord baseRec : baseMetadataStore.listBaselines()) {
+          if (baseRec.requiredBaseStoreId().isEmpty()) {
+            allBaselines.add(baseRec);
+          }
+        }
+      }
+
+      // Refresh chunks AFTER listing baseline manifests so any segment published immediately
+      // before a selected manifest is guaranteed visible and reflected in loaded base segments.
+      diskStore.refreshChunks();
+
+      String activeBaseStoreId =
+          diskStore.isReadOnly() ? diskStore.getStoreId() : diskStore.getBaseStoreId();
+      ImmutableList<String> activeBaseChunkSegments =
+          diskStore.isReadOnly()
+              ? diskStore.getLoadedChunkSegmentNames()
+              : diskStore.getBaseLoadedChunkSegmentNames();
+      List<BaselineRecord> rankedBaselines =
+          LocalSkycacheMetadataStore.rankCompatibleBaselines(
+              allBaselines,
               bazelVersion,
               configAndStarlarkHash,
               externalEnvHash,
@@ -262,9 +315,43 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
               useFakeStampData,
               headCommit,
               options.getSkycacheBaselineCommit(),
-              currentDirtyHash);
+              currentDirtyHash,
+              activeBaseStoreId,
+              activeBaseChunkSegments);
 
-      if (baseline == null) {
+      BaselineRecord baseline = null;
+      WorkspaceDiff diffFromBaseline = null;
+      for (BaselineRecord candidate : rankedBaselines) {
+        if (!candidate.clean()) {
+          baseline = candidate;
+          diffFromBaseline =
+              new WorkspaceDiff(
+                  ImmutableSet.of(),
+                  ImmutableSet.of(),
+                  ImmutableSet.of(),
+                  candidate.dirtyStateHash());
+          break;
+        }
+        try {
+          diffFromBaseline =
+              LocalSkycacheWorkspaceState.computeDiffFromBaseline(
+                  workspaceRoot, candidate.baseCommitSha(), outputBase, execRoot);
+          baseline = candidate;
+          break;
+        } catch (IOException candidateErr) {
+          env.getReporter()
+              .handle(
+                  Event.warn(
+                      String.format(
+                          "Local Skycache v2 download: skipping unusable baseline %s (%s)",
+                          candidate
+                              .baseCommitSha()
+                              .substring(0, Math.min(12, candidate.baseCommitSha().length())),
+                          candidateErr.getMessage())));
+        }
+      }
+
+      if (baseline == null || diffFromBaseline == null) {
         // M1: Explicitly disable Skycache reuse (never fall back to hitting another baseline!).
         clearLocalState();
         env.getReporter()
@@ -273,24 +360,13 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
                     String.format(
                         "Local Skycache v2 download: no compatible primed baseline found in %s"
                             + " (requested=%s, config=%s); falling back to local evaluation.",
-                        cacheDir,
+                        describeDirs,
                         options.getSkycacheBaselineCommit().isEmpty()
                             ? "<auto>"
                             : options.getSkycacheBaselineCommit(),
                         configAndStarlarkHash.substring(0, 12))));
         return PreparedSession.disabledSession();
       }
-
-      // Refresh chunks AFTER selecting the baseline manifest so any segment published immediately
-      // before the selected manifest is guaranteed visible in this command.
-      diskStore.refreshChunks();
-
-      WorkspaceDiff diffFromBaseline =
-          baseline.clean()
-              ? LocalSkycacheWorkspaceState.computeDiffFromBaseline(
-                  workspaceRoot, baseline.baseCommitSha(), outputBase, execRoot)
-              : new WorkspaceDiff(
-                  ImmutableSet.of(), ImmutableSet.of(), ImmutableSet.of(), baseline.dirtyStateHash());
 
       VersionedChanges versionedChanges = diffFromBaseline.toVersionedChanges();
       FingerprintValueStore invStore =
@@ -304,16 +380,15 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
               COMMAND_EXECUTOR,
               fingerprinter,
               versionedChanges,
-              metadataStore,
               baseline);
 
       env.getReporter()
           .handle(
               Event.info(
                   String.format(
-                      "Local Skycache v2 download: dir=%s baseline=%s snapshot=%s head=%s"
+                      "Local Skycache v2 download: %s baseline=%s snapshot=%s head=%s"
                           + " diffFiles=%d (inPlace=%d, structural=%d)",
-                      cacheDir,
+                      describeDirs,
                       baseline
                           .baseCommitSha()
                           .substring(0, Math.min(12, baseline.baseCommitSha().length())),
@@ -329,8 +404,8 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
                   "local-v2:" + baseline.snapshotDigest() + ":" + diffFromBaseline.diffFingerprint(),
                   0));
       return new PreparedSession(false, IntVersion.of(baseline.evaluatingVersion()), clientId);
-    } catch (IOException e) {
-      clearLocalState();
+    } catch (IOException | InvalidPathException e) {
+      closeStores();
       if (mode.isUploadEnabled()) {
         throw fail("Local Skycache v2 upload refused (fail-closed): " + e.getMessage());
       }
@@ -346,15 +421,71 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
     }
   }
 
-  private synchronized void ensureStoreInitialized(java.nio.file.Path cacheDir) throws IOException {
-    if (diskStore == null || !cacheDir.equals(activeCacheDir)) {
-      if (diskStore != null) {
-        diskStore.close();
+  private synchronized void ensureStoreInitialized(
+      @Nullable DirIdentity baseIdentity, @Nullable DirIdentity localIdentity) throws IOException {
+    if (diskStore == null
+        || !Objects.equals(baseIdentity, activeBaseIdentity)
+        || !Objects.equals(localIdentity, activeLocalIdentity)) {
+      closeStores();
+
+      java.nio.file.Path baseDir = baseIdentity != null ? baseIdentity.canonicalPath() : null;
+      java.nio.file.Path localDir = localIdentity != null ? localIdentity.canonicalPath() : null;
+      LocalDiskFingerprintValueStore newStore =
+          LocalDiskFingerprintValueStore.openLayered(baseDir, localDir);
+      try {
+        LocalSkycacheMetadataStore newBaseMeta =
+            baseDir != null
+                ? LocalSkycacheMetadataStore.openReadOnly(
+                    baseDir.resolve(LocalDiskFingerprintValueStore.FORMAT_VERSION_DIR))
+                : null;
+        LocalSkycacheMetadataStore newLocalMeta =
+            localDir != null
+                ? new LocalSkycacheMetadataStore(
+                    newStore.getV2Root(), newStore.getCanonicalCacheDir(), baseDir)
+                : null;
+        diskStore = newStore;
+        baseMetadataStore = newBaseMeta;
+        localMetadataStore = newLocalMeta;
+        // Re-inspect localIdentity after creation so its newly persisted v4 inode & store.id match
+        // subsequent commands without reopening unnecessarily.
+        activeBaseIdentity = baseIdentity;
+        activeLocalIdentity =
+            localDir != null ? LocalDiskFingerprintValueStore.inspectDirIdentity(localDir) : null;
+      } catch (IOException | RuntimeException e) {
+        newStore.close();
+        throw e;
       }
-      diskStore = new LocalDiskFingerprintValueStore(cacheDir);
-      metadataStore = new LocalSkycacheMetadataStore(diskStore.getV2Root());
-      activeCacheDir = cacheDir;
+    } else if (localIdentity != null) {
+      // Revalidate writable directories on persistent store reuse so post-open symlink
+      // substitutions under localDir cannot redirect writes into baseDir.
+      diskStore.validateWritableDirectories();
+      if (localMetadataStore != null) {
+        localMetadataStore.validateWritableDirectories();
+      }
     }
+  }
+
+  private synchronized void closeStores() {
+    clearLocalState();
+    if (diskStore != null) {
+      diskStore.close();
+      diskStore = null;
+    }
+    baseMetadataStore = null;
+    localMetadataStore = null;
+    activeBaseIdentity = null;
+    activeLocalIdentity = null;
+  }
+
+  private static String describeDirs(
+      @Nullable java.nio.file.Path baseDir, @Nullable java.nio.file.Path localDir) {
+    if (baseDir != null && localDir != null) {
+      return "baseDir=" + baseDir + " (ro) localDir=" + localDir;
+    }
+    if (baseDir != null) {
+      return "baseDir=" + baseDir + " (ro)";
+    }
+    return "dir=" + localDir;
   }
 
   private void clearLocalState() {
@@ -364,8 +495,8 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
     activeInvalidationStore = null;
     analysisCacheClient = null;
     metadataParams = null;
-    if (metadataStore != null) {
-      metadataStore.setCurrentUploadContext(null);
+    if (localMetadataStore != null) {
+      localMetadataStore.setCurrentUploadContext(null);
     }
   }
 
@@ -409,8 +540,8 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
   @Override
   @Nullable
   public ListenableFuture<? extends RemoteAnalysisMetadataWriter> getMetadataWriter() {
-    if (metadataStore != null && metadataParams != null) {
-      return immediateFuture(metadataStore);
+    if (localMetadataStore != null && metadataParams != null) {
+      return immediateFuture(localMetadataStore);
     }
     return null;
   }
@@ -433,13 +564,7 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
 
   @Override
   public synchronized void blazeShutdown() {
-    clearLocalState();
-    if (diskStore != null) {
-      diskStore.close();
-      diskStore = null;
-    }
-    metadataStore = null;
-    activeCacheDir = null;
+    closeStores();
   }
 
   /**

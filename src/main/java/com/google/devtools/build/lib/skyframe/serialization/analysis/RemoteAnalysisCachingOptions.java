@@ -194,10 +194,22 @@ public abstract class RemoteAnalysisCachingOptions extends OptionsBase {
       documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
       effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
       help =
-          "Directory path for the persistent local/shared OSS Skycache backend (disk KV store,"
+          "Directory path for the writable local/shared OSS Skycache backend (disk KV store,"
               + " Git/filesystem invalidation, and baseline metadata). Safe to share across local"
-              + " worktrees and flag switches.")
+              + " worktrees and flag switches, or layer atop --experimental_local_skycache_base_dir.")
   public abstract String getLocalSkycacheDir();
+
+  @Option(
+      name = "experimental_local_skycache_base_dir",
+      defaultValue = "",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
+      help =
+          "Optional strictly read-only base directory for the persistent local/shared analysis"
+              + " cache (e.g., a merged-branch baseline layer or read-only Firecracker block"
+              + " mount). Bazel never creates directories or writes files under this path. May be"
+              + " used alone in download mode, or layered beneath --experimental_local_skycache_dir.")
+  public abstract String getLocalSkycacheBaseDir();
 
   @Option(
       name = "experimental_skycache_baseline_commit",
