@@ -231,4 +231,25 @@ public abstract class RemoteAnalysisCachingOptions extends OptionsBase {
               + " the exact dirty state. Only recommended for single-user local flag-toggle"
               + " workflows.")
   public abstract boolean getSkycacheAllowDirtyUpload();
+
+  @Option(
+      name = "experimental_local_skycache_compact_threshold",
+      defaultValue = "0",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
+      help =
+          "Minimum number of chunk segment packfiles in --experimental_local_skycache_dir before"
+              + " standalone uploads trigger single-pack compaction under v5/gc.lock. Defaults to"
+              + " 0 (disabled); set to e.g. 2 or 4 in trusted post-land priming pipelines.")
+  public abstract int getLocalSkycacheCompactThreshold();
+
+  @Option(
+      name = "experimental_local_skycache_retain_baselines",
+      defaultValue = "8",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
+      help =
+          "Maximum number of newest baseline manifests retained per configuration during local"
+              + " analysis cache compaction. Set to 0 to keep all manifests.")
+  public abstract int getLocalSkycacheRetainBaselines();
 }

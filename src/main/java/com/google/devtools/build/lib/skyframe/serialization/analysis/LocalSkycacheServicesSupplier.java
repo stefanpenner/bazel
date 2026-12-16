@@ -242,10 +242,42 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
                                     + " manifest publication."));
                     return false;
                   }
-                  // Atomically seal & publish all v3 segment packfiles BEFORE the manifest becomes
+                  // Atomically seal & publish all v5 segment packfiles BEFORE the manifest becomes
                   // visible to any reader process.
                   diskStore.flushAllSegments();
                   return true;
+                },
+                activeStoreForUpload::acquireExclusiveStoreLock,
+                () -> {
+                  int compactThreshold = options.getLocalSkycacheCompactThreshold();
+                  if (compactThreshold <= 0
+                      || activeStoreForUpload.hasBaseStore()
+                      || activeStoreForUpload.getLoadedChunkSegmentNames().size()
+                          < compactThreshold) {
+                    return;
+                  }
+                  try {
+                    LocalDiskFingerprintValueStore.CompactionStats stats =
+                        activeStoreForUpload.compact(
+                            localMetadataStore, options.getLocalSkycacheRetainBaselines());
+                    env.getReporter()
+                        .handle(
+                            Event.info(
+                                String.format(
+                                    "Local Skycache v5 compacted: chunks %d -> %d, invCompacted=%d,"
+                                        + " manifestsPruned=%d, invPruned=%d",
+                                    stats.chunkSegmentsBefore(),
+                                    stats.chunkSegmentsAfter(),
+                                    stats.invNamespacesCompacted(),
+                                    stats.manifestsPruned(),
+                                    stats.invDirsPruned())));
+                  } catch (IOException compactErr) {
+                    env.getReporter()
+                        .handle(
+                            Event.warn(
+                                "Local Skycache v5 post-upload compaction skipped: "
+                                    + compactErr.getMessage()));
+                  }
                 });
         localMetadataStore.setCurrentUploadContext(uploadCtx);
 

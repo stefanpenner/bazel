@@ -29,13 +29,17 @@ import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
@@ -63,6 +67,33 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
 
   private static final String FORMAT_VERSION = "2";
 
+  /** Package-private hook for deterministic manifest read I/O failure testing. */
+  @FunctionalInterface
+  interface ManifestInputOpener {
+    InputStream open(Path path) throws IOException;
+  }
+
+  /** Package-private hook for deterministic manifest attribute I/O failure testing. */
+  @FunctionalInterface
+  interface ManifestAttributeReader {
+    BasicFileAttributes read(Path path) throws IOException;
+  }
+
+  private static volatile ManifestInputOpener manifestInputOpener = Files::newInputStream;
+  private static volatile ManifestAttributeReader manifestAttributeReader =
+      p -> Files.readAttributes(p, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+
+  static void setManifestInputOpenerForTesting(@Nullable ManifestInputOpener opener) {
+    manifestInputOpener = opener != null ? opener : Files::newInputStream;
+  }
+
+  static void setManifestAttributeReaderForTesting(@Nullable ManifestAttributeReader reader) {
+    manifestAttributeReader =
+        reader != null
+            ? reader
+            : p -> Files.readAttributes(p, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+  }
+
   record BaselineRecord(
       String snapshotDigest,
       String baseCommitSha,
@@ -79,6 +110,11 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
       String requiredBaseStoreId,
       ImmutableList<String> requiredBaseChunkSegments) {}
 
+  @FunctionalInterface
+  interface StoreLockAcquirer {
+    LocalDiskFingerprintValueStore.StoreLock acquire() throws IOException;
+  }
+
   record UploadContext(
       String snapshotDigest,
       String baseCommitSha,
@@ -88,7 +124,9 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
       String dirtyStateHash,
       String requiredBaseStoreId,
       Supplier<ImmutableList<String>> requiredBaseChunkSegmentsSupplier,
-      Callable<Boolean> postBuildConsistencyCheck) {
+      Callable<Boolean> postBuildConsistencyCheck,
+      @Nullable StoreLockAcquirer storeLockAcquirer,
+      @Nullable Runnable postPublishAction) {
     UploadContext(
         String snapshotDigest,
         String baseCommitSha,
@@ -106,7 +144,33 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
           dirtyStateHash,
           "",
           ImmutableList::of,
-          postBuildConsistencyCheck);
+          postBuildConsistencyCheck,
+          null,
+          null);
+    }
+
+    UploadContext(
+        String snapshotDigest,
+        String baseCommitSha,
+        String workspacePrefix,
+        String externalEnvHash,
+        boolean clean,
+        String dirtyStateHash,
+        String requiredBaseStoreId,
+        Supplier<ImmutableList<String>> requiredBaseChunkSegmentsSupplier,
+        Callable<Boolean> postBuildConsistencyCheck) {
+      this(
+          snapshotDigest,
+          baseCommitSha,
+          workspacePrefix,
+          externalEnvHash,
+          clean,
+          dirtyStateHash,
+          requiredBaseStoreId,
+          requiredBaseChunkSegmentsSupplier,
+          postBuildConsistencyCheck,
+          null,
+          null);
     }
 
     UploadContext(
@@ -128,7 +192,9 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
           dirtyStateHash,
           requiredBaseStoreId,
           () -> requiredBaseChunkSegments,
-          postBuildConsistencyCheck);
+          postBuildConsistencyCheck,
+          null,
+          null);
     }
   }
 
@@ -214,119 +280,222 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
       return false;
     }
 
-    // C3: Verify the workspace snapshot did not mutate between pre-analysis capture and upload
-    // completion. Abort publication if any file or HEAD changed.
-    try {
-      if (!Boolean.TRUE.equals(ctx.postBuildConsistencyCheck().call())) {
-        return false;
+    // Hold cross-process v5/gc.lock across [consistency check + segment flush -> manifest
+    // publication -> optional compaction] so concurrent pruning can never delete inv/S before
+    // manifest S is durably linked.
+    try (LocalDiskFingerprintValueStore.StoreLock ignored =
+        ctx.storeLockAcquirer() != null ? ctx.storeLockAcquirer().acquire() : null) {
+      // C3: Verify the workspace snapshot did not mutate between pre-analysis capture and upload
+      // completion. Abort publication if any file or HEAD changed.
+      try {
+        if (!Boolean.TRUE.equals(ctx.postBuildConsistencyCheck().call())) {
+          return false;
+        }
+      } catch (Exception e) {
+        throw new IOException("Post-build snapshot consistency check failed: " + e.getMessage(), e);
       }
-    } catch (Exception e) {
-      throw new IOException("Post-build snapshot consistency check failed: " + e.getMessage(), e);
-    }
 
-    // Revalidate writable directories immediately before publication to defend against post-open
-    // symlink replacement on a persistent Bazel server.
+      // Revalidate writable directories immediately before publication to defend against post-open
+      // symlink replacement on a persistent Bazel server.
+      validateWritableDirectories();
+
+      String targetsCsv = String.join(",", targets);
+      long createdAt = System.currentTimeMillis();
+      String requiredBaseStoreId = ctx.requiredBaseStoreId();
+      ImmutableList<String> requiredBaseSegments =
+          requiredBaseStoreId.isEmpty()
+              ? ImmutableList.of()
+              : ctx.requiredBaseChunkSegmentsSupplier().get();
+      String requiredBaseSegmentsCsv = String.join(",", requiredBaseSegments);
+      String manifestSha =
+          computeManifestChecksum(
+              ctx.snapshotDigest(),
+              ctx.baseCommitSha(),
+              ctx.workspacePrefix(),
+              ctx.externalEnvHash(),
+              ctx.clean(),
+              ctx.dirtyStateHash(),
+              evaluatingVersion,
+              configurationHash,
+              useFakeStampData,
+              blazeVersion,
+              targetsCsv,
+              createdAt,
+              requiredBaseStoreId,
+              requiredBaseSegmentsCsv);
+
+      Properties props = new Properties();
+      props.setProperty("formatVersion", FORMAT_VERSION);
+      props.setProperty("invocationId", invocationId);
+      props.setProperty("snapshotDigest", ctx.snapshotDigest());
+      props.setProperty("baseCommitSha", ctx.baseCommitSha());
+      props.setProperty("workspacePrefix", ctx.workspacePrefix());
+      props.setProperty("externalEnvHash", ctx.externalEnvHash());
+      props.setProperty("clean", Boolean.toString(ctx.clean()));
+      props.setProperty("dirtyStateHash", ctx.dirtyStateHash());
+      props.setProperty("evaluatingVersion", Long.toString(evaluatingVersion));
+      props.setProperty("configurationHash", configurationHash);
+      props.setProperty("useFakeStampData", Boolean.toString(useFakeStampData));
+      props.setProperty("bazelVersion", blazeVersion);
+      props.setProperty("targets", targetsCsv);
+      props.setProperty("createdAtMillis", Long.toString(createdAt));
+      if (!requiredBaseStoreId.isEmpty()) {
+        props.setProperty("requiredBaseStoreId", requiredBaseStoreId);
+        props.setProperty("requiredBaseChunkSegments", requiredBaseSegmentsCsv);
+      }
+      props.setProperty("manifestSha256", manifestSha);
+
+      String filename =
+          Hashing.sha256()
+              .hashString(
+                  ctx.snapshotDigest()
+                      + "|"
+                      + configurationHash
+                      + "|"
+                      + useFakeStampData
+                      + "|"
+                      + blazeVersion
+                      + "|"
+                      + manifestSha,
+                  UTF_8)
+              .toString()
+              + ".manifest";
+      Path target = metaDir.resolve(filename);
+      Path tmp = tmpDir.resolve("meta." + UUID.randomUUID() + ".tmp");
+      try {
+        ByteArrayOutputStream encoded = new ByteArrayOutputStream();
+        props.store(encoded, "OSS Local Analysis Cache Baseline Manifest");
+        byte[] bytes = encoded.toByteArray();
+        try (FileChannel ch =
+            FileChannel.open(
+                tmp, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+          ByteBuffer src = ByteBuffer.wrap(bytes);
+          while (src.hasRemaining()) {
+            ch.write(src);
+          }
+          ch.force(/* metaData= */ true);
+        }
+        validateWritableDirectories();
+        try {
+          Files.createLink(target, tmp);
+          LocalDiskFingerprintValueStore.syncDirectoryRequired(metaDir);
+        } catch (FileAlreadyExistsException ignoredExists) {
+          // Identical content-addressed manifest already published.
+        }
+        if (ctx.postPublishAction() != null) {
+          ctx.postPublishAction().run();
+        }
+        return true;
+      } finally {
+        try {
+          Files.deleteIfExists(tmp);
+        } catch (IOException ignoredCleanup) {
+        }
+      }
+    }
+  }
+
+  record PruneResult(int prunedCount, Set<String> retainedSnapshotDigests) {}
+
+  private record ManifestGroupKey(
+      String bazelVersion,
+      String configurationHash,
+      String externalEnvHash,
+      String workspacePrefix,
+      boolean useFakeStampData) {}
+
+  private static boolean isEligibleManifestFileOrThrow(Path p) throws IOException {
+    BasicFileAttributes attrs = manifestAttributeReader.read(p);
+    return !attrs.isSymbolicLink() && attrs.isRegularFile();
+  }
+
+  /**
+   * Retains at most {@code retainPerConfig} newest verified baseline manifests per typed {@link
+   * ManifestGroupKey} and deletes older excess manifests. Aborts immediately with {@link
+   * IOException} if any manifest attribute lookup, manifest read, or directory sync fails, and
+   * unconditionally syncs {@code metaDir} before returning retained snapshots so retries after a
+   * prior failed sync cannot bypass the durability barrier.
+   */
+  PruneResult pruneExcessManifests(int retainPerConfig) throws IOException {
+    if (readOnly || tmpDir == null) {
+      throw new IOException("Cannot prune manifests in read-only metadata store");
+    }
     validateWritableDirectories();
 
-    String targetsCsv = String.join(",", targets);
-    long createdAt = System.currentTimeMillis();
-    String requiredBaseStoreId = ctx.requiredBaseStoreId();
-    ImmutableList<String> requiredBaseSegments =
-        requiredBaseStoreId.isEmpty()
-            ? ImmutableList.of()
-            : ctx.requiredBaseChunkSegmentsSupplier().get();
-    String requiredBaseSegmentsCsv = String.join(",", requiredBaseSegments);
-    String manifestSha =
-        computeManifestChecksum(
-            ctx.snapshotDigest(),
-            ctx.baseCommitSha(),
-            ctx.workspacePrefix(),
-            ctx.externalEnvHash(),
-            ctx.clean(),
-            ctx.dirtyStateHash(),
-            evaluatingVersion,
-            configurationHash,
-            useFakeStampData,
-            blazeVersion,
-            targetsCsv,
-            createdAt,
-            requiredBaseStoreId,
-            requiredBaseSegmentsCsv);
-
-    Properties props = new Properties();
-    props.setProperty("formatVersion", FORMAT_VERSION);
-    props.setProperty("invocationId", invocationId);
-    props.setProperty("snapshotDigest", ctx.snapshotDigest());
-    props.setProperty("baseCommitSha", ctx.baseCommitSha());
-    props.setProperty("workspacePrefix", ctx.workspacePrefix());
-    props.setProperty("externalEnvHash", ctx.externalEnvHash());
-    props.setProperty("clean", Boolean.toString(ctx.clean()));
-    props.setProperty("dirtyStateHash", ctx.dirtyStateHash());
-    props.setProperty("evaluatingVersion", Long.toString(evaluatingVersion));
-    props.setProperty("configurationHash", configurationHash);
-    props.setProperty("useFakeStampData", Boolean.toString(useFakeStampData));
-    props.setProperty("bazelVersion", blazeVersion);
-    props.setProperty("targets", targetsCsv);
-    props.setProperty("createdAtMillis", Long.toString(createdAt));
-    if (!requiredBaseStoreId.isEmpty()) {
-      props.setProperty("requiredBaseStoreId", requiredBaseStoreId);
-      props.setProperty("requiredBaseChunkSegments", requiredBaseSegmentsCsv);
-    }
-    props.setProperty("manifestSha256", manifestSha);
-
-    String filename =
-        Hashing.sha256()
-            .hashString(
-                ctx.snapshotDigest()
-                    + "|"
-                    + configurationHash
-                    + "|"
-                    + useFakeStampData
-                    + "|"
-                    + blazeVersion
-                    + "|"
-                    + manifestSha,
-                UTF_8)
-            .toString()
-            + ".manifest";
-    Path target = metaDir.resolve(filename);
-    Path tmp = tmpDir.resolve("meta." + UUID.randomUUID() + ".tmp");
-    try {
-      ByteArrayOutputStream encoded = new ByteArrayOutputStream();
-      props.store(encoded, "OSS Local Analysis Cache Baseline Manifest");
-      byte[] bytes = encoded.toByteArray();
-      try (FileChannel ch =
-          FileChannel.open(
-              tmp, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
-        ByteBuffer src = ByteBuffer.wrap(bytes);
-        while (src.hasRemaining()) {
-          ch.write(src);
+    record ManifestFile(Path path, BaselineRecord record) {}
+    Map<ManifestGroupKey, List<ManifestFile>> byConfig = new HashMap<>();
+    Set<String> allSnaps = new HashSet<>();
+    try (DirectoryStream<Path> stream = Files.newDirectoryStream(metaDir, "*.manifest")) {
+      for (Path p : stream) {
+        // Fail closed on any attribute I/O error so a transient stat error never omits a live
+        // manifest from retainedSnapshots.
+        if (!isEligibleManifestFileOrThrow(p)) {
+          continue;
         }
-        ch.force(/* metaData= */ true);
+        // Fail closed on any I/O error reading a manifest so we never omit a live snapshot.
+        BaselineRecord rec = readVerifiedManifestOrThrowIo(p);
+        if (rec == null) {
+          continue;
+        }
+        allSnaps.add(rec.snapshotDigest());
+        ManifestGroupKey groupKey =
+            new ManifestGroupKey(
+                rec.bazelVersion(),
+                rec.configurationHash(),
+                rec.externalEnvHash(),
+                rec.workspacePrefix(),
+                rec.useFakeStampData());
+        byConfig.computeIfAbsent(groupKey, unused -> new ArrayList<>()).add(new ManifestFile(p, rec));
       }
-      validateWritableDirectories();
-      try {
-        Files.createLink(target, tmp);
-      } catch (FileAlreadyExistsException ignored) {
-        // Identical content-addressed manifest already published.
-      }
-      return true;
-    } finally {
-      try {
-        Files.deleteIfExists(tmp);
-      } catch (IOException ignored) {
+    } catch (DirectoryIteratorException e) {
+      throw e.getCause();
+    }
+
+    if (retainPerConfig <= 0) {
+      LocalDiskFingerprintValueStore.syncDirectoryRequired(metaDir);
+      return new PruneResult(0, allSnaps);
+    }
+
+    int pruned = 0;
+    Set<String> retainedSnaps = new HashSet<>();
+    for (List<ManifestFile> group : byConfig.values()) {
+      group.sort(
+          Comparator.comparingLong((ManifestFile mf) -> mf.record().createdAtMillis())
+              .reversed()
+              .thenComparing(mf -> mf.path().getFileName().toString()));
+      for (int i = 0; i < group.size(); i++) {
+        ManifestFile mf = group.get(i);
+        if (i < retainPerConfig) {
+          retainedSnaps.add(mf.record().snapshotDigest());
+        } else {
+          if (Files.deleteIfExists(mf.path())) {
+            pruned++;
+          }
+        }
       }
     }
+    // Unconditionally sync metaDir even when pruned == 0 so a retry after an earlier failed
+    // metaDir sync cannot authorize destructive invalidation pruning before prior unlinks are
+    // durable.
+    LocalDiskFingerprintValueStore.syncDirectoryRequired(metaDir);
+    return new PruneResult(pruned, retainedSnaps);
   }
 
   /** Lists all verified baseline manifests in {@code metadata/}. */
   List<BaselineRecord> listBaselines() {
     List<BaselineRecord> records = new ArrayList<>();
-    if (!Files.isDirectory(metaDir)) {
+    if (!Files.isDirectory(metaDir, LinkOption.NOFOLLOW_LINKS)) {
       return records;
     }
     try (DirectoryStream<Path> stream = Files.newDirectoryStream(metaDir, "*.manifest")) {
       for (Path p : stream) {
+        try {
+          if (!isEligibleManifestFileOrThrow(p)) {
+            continue;
+          }
+        } catch (IOException ignored) {
+          continue;
+        }
         BaselineRecord rec = tryReadVerifiedManifest(p);
         if (rec != null) {
           records.add(rec);
@@ -339,9 +508,22 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
 
   @Nullable
   private static BaselineRecord tryReadVerifiedManifest(Path path) {
-    try (InputStream in = Files.newInputStream(path)) {
-      Properties props = new Properties();
+    try {
+      return readVerifiedManifestOrThrowIo(path);
+    } catch (IOException ignored) {
+      return null;
+    }
+  }
+
+  @Nullable
+  private static BaselineRecord readVerifiedManifestOrThrowIo(Path path) throws IOException {
+    Properties props = new Properties();
+    try (InputStream in = manifestInputOpener.open(path)) {
       props.load(in);
+    } catch (IllegalArgumentException ignored) {
+      return null;
+    }
+    try {
 
       // M2: Require formatVersion=2 and EVERY mandatory identity field (no silent defaults!).
       if (!FORMAT_VERSION.equals(props.getProperty("formatVersion"))) {
@@ -456,7 +638,7 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
           createdAt,
           requiredBaseStoreId,
           segBuilder.build());
-    } catch (IOException | IllegalArgumentException ignored) {
+    } catch (IllegalArgumentException ignored) {
       return null;
     }
   }
