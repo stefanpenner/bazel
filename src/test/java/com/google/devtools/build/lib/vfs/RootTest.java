@@ -399,6 +399,5 @@ public class RootTest {
     }
     codedOut.flush();
     return ByteString.copyFrom(out.toByteArray());
->>>>>>> 3530cd23f3 (Relocate external repository roots in RootCodec across distinct output bases)
   }
 }

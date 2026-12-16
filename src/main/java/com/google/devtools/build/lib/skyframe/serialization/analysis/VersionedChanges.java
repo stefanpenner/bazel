@@ -156,6 +156,47 @@ final class VersionedChanges {
     insertChange(getParentDirectory(path), version, listingChanges);
   }
 
+  /**
+   * Registers an in-place content modification to an existing file whose directory entry (name and
+   * type) did not change.
+   */
+  void registerFileContentChangeOnly(String path, int version) {
+    insertChange(path, version, fileChanges);
+  }
+
+  /**
+   * Registers a directory whose existence or type changed between baseline and current workspace
+   * (e.g., a newly created or deleted directory), invalidating its file-state (for negative glob
+   * existence checks), its own listing, and its parent's directory listing.
+   */
+  void registerDirectoryPresenceChange(String dirPath, int version) {
+    insertChange(dirPath, version, fileChanges);
+    insertChange(dirPath, version, listingChanges);
+    if (!dirPath.isEmpty()) {
+      insertChange(getParentDirectory(dirPath), version, listingChanges);
+    }
+  }
+
+  /**
+   * Registers a file addition, deletion, type-change, or untracked path, invalidating both the
+   * file itself and the directory listings of all ancestor directories up to the workspace root
+   * (sound for recursive {@code glob} dependencies).
+   */
+  void registerFileAndAncestorListingChange(String path, int version) {
+    insertChange(path, version, fileChanges);
+    String dir = getParentDirectory(path);
+    while (true) {
+      // Register BOTH file-state (for negative directory existence deps like missing glob
+      // prefixes) AND listing-state for every ancestor directory up to the workspace root.
+      insertChange(dir, version, fileChanges);
+      insertChange(dir, version, listingChanges);
+      if (dir.isEmpty()) {
+        break;
+      }
+      dir = getParentDirectory(dir);
+    }
+  }
+
   @VisibleForTesting
   static int findMinimumVersionGreaterThanOrEqualTo(@Nullable int[] versions, int minVersion) {
     if (versions == null) {

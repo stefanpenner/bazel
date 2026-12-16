@@ -24,6 +24,7 @@ import com.google.devtools.build.lib.concurrent.safeexecutor.SafeExecutorOwner;
 import com.google.devtools.build.lib.runtime.BlazeModule;
 import com.google.devtools.build.lib.runtime.BlazeRuntime;
 import com.google.devtools.build.lib.runtime.WorkspaceBuilder;
+import com.google.devtools.build.lib.skyframe.serialization.analysis.LocalSkycacheServicesSupplier;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCachingServicesSupplier;
 import com.google.errorprone.annotations.ForOverride;
 import java.util.function.Supplier;
@@ -80,7 +81,7 @@ public class SerializationModule extends BlazeModule {
   @ForOverride
   protected RemoteAnalysisCachingServicesSupplier getAnalysisCachingServicesSupplier(
       BlazeRuntime runtime) {
-    return InMemoryRemoteAnalysisCachingServicesSupplier.INSTANCE;
+    return new LocalSkycacheServicesSupplier();
   }
 
   @ForOverride

@@ -467,3 +467,19 @@ java_test(
         "//third_party/java/truth",
     ],
 )
+
+java_test(
+    name = "LocalDiskFingerprintValueStoreTest",
+    size = "small",
+    srcs = ["LocalDiskFingerprintValueStoreTest.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization:fingerprint_value_store",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization:key_bytes_provider",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization:write_status",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization/analysis:local_skycache",
+        "//third_party/java/guava:collect",
+        "//third_party/java/guava:hash",
+        "//third_party/java/junit",
+        "//third_party/java/truth",
+    ],
+)

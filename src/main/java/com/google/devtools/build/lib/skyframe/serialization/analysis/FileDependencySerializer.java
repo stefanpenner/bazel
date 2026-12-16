@@ -336,8 +336,10 @@ final class FileDependencySerializer {
     FileKey key = future.key();
     RootedPath rootedPath = key.argument();
     RootedPath parentRootedPath;
-    // Builtin files don't change.
+    // Builtin files and untracked roots (e.g. external repos / install base pinned in
+    // FrontierNodeVersion) don't participate in per-workspace-file invalidation.
     if ((rootedPath.getRoot().getFileSystem() instanceof BundledFileSystem)
+        || versionGetter.isUntrackedConstantRoot(rootedPath.getRoot())
         // Assumes that the root folder doesn't change.
         || (parentRootedPath = rootedPath.getParentDirectory()) == null) {
       counters.nodesWaitingForDeps.decrementAndGet();
@@ -590,8 +592,12 @@ final class FileDependencySerializer {
     PathFragment unresolvedTarget = linkParent.getRelative(link);
     if (unresolvedTarget.containsUplevelReferences()) {
       // Assumes that there are no external symlinks. The only tolerated target above the root is
-      // one that immediately re-enters it, which is rewritten to stay within the root.
-      PathFragment rewrittenLink = tryRewriteLinkWithinRoot(parentRootedPath, unresolvedTarget);
+      // one that immediately re-enters it, which is rewritten to stay within the root (unless
+      // cross-worktree relocation forbids basename-dependent re-entry links).
+      PathFragment rewrittenLink =
+          versionGetter.forbidWorkspaceReentrySymlinks()
+              ? null
+              : tryRewriteLinkWithinRoot(parentRootedPath, unresolvedTarget);
       if (rewrittenLink == null) {
         throw new IllegalArgumentException(
             String.format(
@@ -781,7 +787,8 @@ final class FileDependencySerializer {
     counters.nodesWaitingForDeps.incrementAndGet();
 
     RootedPath rootedPath = future.key().argument();
-    if (rootedPath.getRoot().getFileSystem() instanceof BundledFileSystem) {
+    if ((rootedPath.getRoot().getFileSystem() instanceof BundledFileSystem)
+        || versionGetter.isUntrackedConstantRoot(rootedPath.getRoot())) {
       counters.nodesWaitingForDeps.decrementAndGet();
       return future.completeWith(CONSTANT_LISTING); // This listing doesn't change.
     }

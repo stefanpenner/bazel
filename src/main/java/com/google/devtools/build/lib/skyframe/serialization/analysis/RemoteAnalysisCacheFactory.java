@@ -68,9 +68,11 @@ import com.google.devtools.build.lib.util.DetailedExitCode;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.Root.RootCodecDependencies;
+import com.google.devtools.build.skyframe.IntVersion;
 import com.google.devtools.common.options.OptionDefinition;
 import java.util.Collection;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import javax.annotation.Nullable;
 
@@ -133,10 +135,6 @@ public final class RemoteAnalysisCacheFactory {
     if (workspaceInfoFromDiff == null) {
       workspaceInfoFromDiff = new WorkspaceInfoFromDiff() {}; // Rely on default implementations
     }
-    ClientId clientId =
-        workspaceInfoFromDiff
-            .getSnapshot()
-            .orElse(new LongVersionClientId(workspaceInfoFromDiff.getEvaluatingVersion().getVal()));
     HashCode blazeInstallMD5 = computeBlazeInstallMD5(env, options);
 
     byte[] starlarkSemanticsFingerprint =
@@ -157,23 +155,51 @@ public final class RemoteAnalysisCacheFactory {
     BuildOptions trimmedTopLevelOptions = trimConfigurations(testTrimmedTopLevelOptions);
     String untrimmedConfigurationChecksum = trimConfigurations(topLevelOptions).checksum();
 
+    RemoteAnalysisCachingServicesSupplier servicesSupplier =
+        env.getBlazeWorkspace().remoteAnalysisCachingServicesSupplier();
+
+    IntVersion evaluatingVersion = workspaceInfoFromDiff.getEvaluatingVersion();
+    Optional<ClientId> snapshotClientId = workspaceInfoFromDiff.getSnapshot();
+
+    if (servicesSupplier instanceof LocalSkycacheServicesSupplier localSupplier) {
+      LocalSkycacheServicesSupplier.PreparedSession session =
+          localSupplier.prepareSession(
+              env,
+              options,
+              trimmedTopLevelOptions.checksum(),
+              starlarkSemanticsFingerprint,
+              blazeInstallMD5,
+              env.getUseFakeStampData(),
+              env.getBlazeWorkspace().getFingerprinterForAnalysisCaching());
+      if (session != null) {
+        if (session.disabled()) {
+          SkycacheDeps disabledDeps = SkycacheDeps.createDisabled();
+          return new AnalysisDeps(
+              RemoteAnalysisCacheManager.createDisabled(), disabledDeps, disabledDeps);
+        }
+        evaluatingVersion = session.evaluatingVersion();
+        snapshotClientId = session.clientId();
+      }
+    }
+
+    ClientId clientId =
+        snapshotClientId.orElse(new LongVersionClientId(evaluatingVersion.getVal()));
+
     FrontierNodeVersion frontierNodeVersion =
         new FrontierNodeVersion(
             trimmedTopLevelOptions.checksum(),
             blazeInstallMD5,
             starlarkSemanticsFingerprint,
-            workspaceInfoFromDiff.getEvaluatingVersion(),
+            evaluatingVersion,
             nullToEmpty(options.getAnalysisCacheKeyDistinguisherForTesting()),
             env.getUseFakeStampData(),
-            workspaceInfoFromDiff.getSnapshot());
+            snapshotClientId);
     logger.atInfo().log(
         "Remote analysis caching SkyValue version: %s (actual evaluating version: %s)",
-        frontierNodeVersion, workspaceInfoFromDiff.getEvaluatingVersion());
+        frontierNodeVersion, evaluatingVersion);
 
     // Create various objects we need
 
-    RemoteAnalysisCachingServicesSupplier servicesSupplier =
-        env.getBlazeWorkspace().remoteAnalysisCachingServicesSupplier();
     servicesSupplier.configure(
         env.getOptions(),
         options.getMode(),

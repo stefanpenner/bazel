@@ -18,7 +18,10 @@ import static com.google.common.util.concurrent.Futures.whenAllSucceed;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.devtools.build.lib.concurrent.safeexecutor.SafeExecutor.safeDirectExecutor;
 import static com.google.devtools.build.lib.skyframe.serialization.proto.DataType.DATA_TYPE_ANALYSIS_NODE;
+import static com.google.devtools.build.lib.skyframe.serialization.proto.DataType.DATA_TYPE_EMPTY;
 import static com.google.devtools.build.lib.skyframe.serialization.proto.DataType.DATA_TYPE_EXECUTION_NODE;
+import static com.google.devtools.build.lib.skyframe.serialization.proto.DataType.DATA_TYPE_FILE;
+import static com.google.devtools.build.lib.skyframe.serialization.proto.DataType.DATA_TYPE_LISTING;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Stopwatch;
@@ -58,10 +61,15 @@ import com.google.devtools.build.lib.skyframe.serialization.ProfileCollector;
 import com.google.devtools.build.lib.skyframe.serialization.SerializationResult;
 import com.google.devtools.build.lib.skyframe.serialization.SharedValueSerializationContext;
 import com.google.devtools.build.lib.skyframe.serialization.WriteStatus;
+import com.google.devtools.build.lib.skyframe.serialization.analysis.InvalidationDataInfoOrFuture.ConstantFileData;
+import com.google.devtools.build.lib.skyframe.serialization.analysis.InvalidationDataInfoOrFuture.ConstantListingData;
+import com.google.devtools.build.lib.skyframe.serialization.analysis.InvalidationDataInfoOrFuture.ConstantNodeData;
+import com.google.devtools.build.lib.skyframe.serialization.analysis.InvalidationDataInfoOrFuture.FileInvalidationDataInfo;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.InvalidationDataInfoOrFuture.FutureFileDataInfo;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.InvalidationDataInfoOrFuture.FutureListingDataInfo;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.InvalidationDataInfoOrFuture.FutureNodeDataInfo;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.InvalidationDataInfoOrFuture.InvalidationDataInfo;
+import com.google.devtools.build.lib.skyframe.serialization.analysis.InvalidationDataInfoOrFuture.ListingInvalidationDataInfo;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.InvalidationDataInfoOrFuture.NodeInvalidationDataInfo;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCachingEventListener.SerializedNodeEvent;
 import com.google.devtools.build.lib.versioning.LongVersionGetter;
@@ -704,20 +712,32 @@ final class SelectedEntrySerializer {
           writeStatuses.addWriteStatus(valueResult.getFutureToBlockWritesOn());
           writeStatuses.addWriteStatus(keyResult.getFutureToBlockWritesOn());
 
-          // Entries representing SkyValues should always have a node as their invalidation info
-          // so that that node can be reported as the invalidation fingerprint to Blaze.
-          if (!(dataInfo instanceof NodeInvalidationDataInfo node)) {
-            throw new IllegalStateException(
-                String.format(
-                    "Expected NodeInvalidationDataInfo for %s, but got %s",
-                    key, dataInfo == null ? "null" : dataInfo.getClass().getSimpleName()));
+          @Nullable WriteStatus invWriteStatus = null;
+          switch (dataInfo) {
+            case null -> codedOut.writeEnumNoTag(DATA_TYPE_EMPTY.getNumber());
+            case ConstantFileData _, ConstantListingData _, ConstantNodeData _ ->
+                codedOut.writeEnumNoTag(DATA_TYPE_EMPTY.getNumber());
+            case FileInvalidationDataInfo fileInfo -> {
+              codedOut.writeEnumNoTag(DATA_TYPE_FILE.getNumber());
+              codedOut.writeStringNoTag(fileInfo.cacheKey());
+              invWriteStatus = fileInfo.writeStatus();
+              writeStatuses.addWriteStatus(invWriteStatus);
+            }
+            case ListingInvalidationDataInfo listingInfo -> {
+              codedOut.writeEnumNoTag(DATA_TYPE_LISTING.getNumber());
+              codedOut.writeStringNoTag(listingInfo.cacheKey());
+              invWriteStatus = listingInfo.writeStatus();
+              writeStatuses.addWriteStatus(invWriteStatus);
+            }
+            case NodeInvalidationDataInfo node -> {
+              codedOut.writeEnumNoTag(
+                  (isExecutionValue(key) ? DATA_TYPE_EXECUTION_NODE : DATA_TYPE_ANALYSIS_NODE)
+                      .getNumber());
+              node.cacheKey().writeTo(codedOut);
+              invWriteStatus = node.writeStatus();
+              writeStatuses.addWriteStatus(invWriteStatus);
+            }
           }
-
-          codedOut.writeEnumNoTag(
-              (isExecutionValue(key) ? DATA_TYPE_EXECUTION_NODE : DATA_TYPE_ANALYSIS_NODE)
-                  .getNumber());
-          node.cacheKey().writeTo(codedOut);
-          writeStatuses.addWriteStatus(node.writeStatus());
           codedOut.writeRawBytes(valueResult.getObject());
           codedOut.flush();
 
@@ -745,7 +765,9 @@ final class SelectedEntrySerializer {
           if (valueResult.getFutureToBlockWritesOn() != null) {
             futuresToBlockOn.add(valueResult.getFutureToBlockWritesOn());
           }
-          futuresToBlockOn.add(node.writeStatus());
+          if (invWriteStatus != null) {
+            futuresToBlockOn.add(invWriteStatus);
+          }
           ListenableFuture<Void> blockedOn =
               whenAllSucceed(futuresToBlockOn).call(() -> null, directExecutor());
           fingerprintValueService

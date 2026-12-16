@@ -259,6 +259,11 @@ public class SequencedSkyframeExecutor extends SkyframeExecutor {
 
   @Nullable
   @Override
+  public boolean supportsSkycacheAnalysisOnly() {
+    return true;
+  }
+
+  @Override
   public WorkspaceInfoFromDiff sync(
       ExtendedEventHandler eventHandler,
       PathPackageLocator packageLocator,

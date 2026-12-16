@@ -73,6 +73,16 @@ public interface RemoteAnalysisCachingServicesSupplier {
   ListenableFuture<? extends FingerprintValueStore> getFingerprintValueStore();
 
   /**
+   * Optional separate {@link FingerprintValueStore} for invalidation DAG records (e.g.
+   * snapshot-namespaced invalidation storage to prevent cross-baseline aliasing). When null,
+   * invalidation records use {@link #getFingerprintValueStore()}.
+   */
+  @Nullable
+  default ListenableFuture<? extends FingerprintValueStore> getInvalidationStore() {
+    return null;
+  }
+
+  /**
    * Gets or creates the analysis cache service interface.
    *
    * <p>This may entail I/O so it is wrapped in a future.

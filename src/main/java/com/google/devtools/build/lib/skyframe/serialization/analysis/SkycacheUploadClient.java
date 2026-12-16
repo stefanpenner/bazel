@@ -26,6 +26,7 @@ import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
 import com.google.devtools.build.lib.server.FailureDetails.RemoteAnalysisCaching;
 import com.google.devtools.build.lib.skyframe.serialization.FingerprintValueService;
 import com.google.devtools.build.lib.skyframe.serialization.FrontierNodeVersion;
+import com.google.devtools.build.lib.skyframe.serialization.KeyValueWriter;
 import com.google.devtools.build.lib.skyframe.serialization.ObjectCodecs;
 import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.util.DetailedExitCode;
@@ -47,6 +48,7 @@ public final class SkycacheUploadClient {
 
   public SkycacheUploadClient(
       FingerprintValueService fingerprintValueService,
+      KeyValueWriter fileInvalidationWriter,
       ObjectCodecs codecs,
       FrontierNodeVersion frontierNodeVersion,
       InMemoryGraph graph,
@@ -59,7 +61,7 @@ public final class SkycacheUploadClient {
         new FileDependencySerializer(
             versionGetter,
             graph,
-            fingerprintValueService,
+            fileInvalidationWriter,
             fingerprintValueService.getExecutor(),
             /* profileCollector= */ null,
             // This client uploads during computation, so there is no selection to walk and no node

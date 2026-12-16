@@ -602,8 +602,27 @@ public final class StarlarkProvider extends StarlarkType
    * For schemaful providers, wraps a {@link NestedSet} back into a {@link Depset} using the
    * predicted element type.
    */
+  @SuppressWarnings("unchecked")
   Depset rewrapDepset(int index, NestedSet<?> nestedSet) {
-    Class<?> type = nestedSet.isEmpty() ? Object.class : depsetTypePredictor.get(index);
+    if (nestedSet.isEmpty()) {
+      return Depset.rewrap(Object.class, nestedSet);
+    }
+    Class<?> type = depsetTypePredictor.get(index);
+    if (type == null) {
+      // A schemaful provider deserialized into a cold server may contain an unwrapped NestedSet
+      // before any local construction populates depsetTypePredictor. Recover the normalized Depset
+      // element class from the first element when homogeneous, falling back to Object.class for
+      // heterogeneous sets so deserialization never fails or poisons depsetTypePredictor.
+      Object first = nestedSet.toList().get(0);
+      try {
+        Depset recovered =
+            Depset.of((Class<Object>) first.getClass(), (NestedSet<Object>) nestedSet);
+        depsetTypePredictor.compareAndExchange(index, null, recovered.getElementClass());
+        return recovered;
+      } catch (IllegalArgumentException e) {
+        return Depset.rewrap(Object.class, nestedSet);
+      }
+    }
     return Depset.rewrap(type, nestedSet);
   }
 

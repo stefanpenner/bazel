@@ -14,6 +14,7 @@
 package com.google.devtools.build.lib.versioning;
 
 import com.google.devtools.build.lib.vfs.Path;
+import com.google.devtools.build.lib.vfs.Root;
 import java.io.IOException;
 
 /** Strategy for retrieving the version number for paths. */
@@ -60,4 +61,22 @@ public interface LongVersionGetter {
    * </ul>
    */
   long getNonexistentPathVersion(Path path) throws IOException;
+
+  /**
+   * Returns true if files under {@code root} (e.g., external repositories or install base already
+   * pinned in the cache version key) should be treated as constant during invalidation DAG
+   * serialization rather than tracked per-file.
+   */
+  default boolean isUntrackedConstantRoot(Root root) {
+    return false;
+  }
+
+  /**
+   * Returns true if symlinks that climb above the workspace root (even if they re-enter it by
+   * workspace basename) must be rejected because cache entries are relocated across worktrees with
+   * different root directory names.
+   */
+  default boolean forbidWorkspaceReentrySymlinks() {
+    return false;
+  }
 }

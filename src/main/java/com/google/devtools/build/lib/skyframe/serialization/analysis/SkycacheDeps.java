@@ -70,6 +70,7 @@ public class SkycacheDeps implements SkycacheWriterDepsProvider, SkycacheReaderD
   private final ListenableFuture<ObjectCodecs> objectCodecs;
   @Nullable private final ListenableFuture<FingerprintValueService> fingerprintValueServiceFuture;
   private final LazyResolver<FingerprintValueService> fingerprintValueService;
+  private final LazyResolver<FingerprintValueService> invalidationValueService;
   private final LazyResolver<? extends RemoteAnalysisCacheClient> analysisCacheClient;
   private final LazyResolver<? extends RemoteAnalysisMetadataWriter> metadataWriter;
   private final SkycacheChannelStateAdvisor channelStateAdvisor;
@@ -129,6 +130,24 @@ public class SkycacheDeps implements SkycacheWriterDepsProvider, SkycacheReaderD
                 directExecutor());
     this.fingerprintValueService =
         new LazyResolver<>(this.fingerprintValueServiceFuture, "fingerprint value service");
+    ListenableFuture<? extends FingerprintValueStore> invalidationStoreFuture =
+        servicesSupplier.getInvalidationStore();
+    this.invalidationValueService =
+        new LazyResolver<>(
+            invalidationStoreFuture == null
+                ? null
+                : Futures.transform(
+                    invalidationStoreFuture,
+                    store ->
+                        new FingerprintValueService(
+                            commandExecutor,
+                            store,
+                            new FingerprintValueCache(
+                                FingerprintValueCache.SyncMode.NOT_LINKED,
+                                maxSerializationCacheSize),
+                            fingerprinterForAnalysisCaching),
+                    directExecutor()),
+            "invalidation value service");
     this.analysisCacheClient =
         new LazyResolver<>(servicesSupplier.getAnalysisCacheClient(), "analysis cache client");
     this.metadataWriter =
@@ -150,6 +169,7 @@ public class SkycacheDeps implements SkycacheWriterDepsProvider, SkycacheReaderD
     this.frontierNodeVersion = null;
     this.fingerprintValueServiceFuture = null;
     this.fingerprintValueService = new LazyResolver<>(null, "");
+    this.invalidationValueService = new LazyResolver<>(null, "");
     this.analysisCacheClient = new LazyResolver<>(null, "");
     this.metadataWriter = new LazyResolver<>(null, "");
     this.channelStateAdvisor = SkycacheChannelStateAdvisor.DISABLED;
@@ -220,7 +240,8 @@ public class SkycacheDeps implements SkycacheWriterDepsProvider, SkycacheReaderD
   @Nullable
   public KeyValueWriter getFileInvalidationWriter() throws InterruptedException {
     checkEnabled();
-    return getFingerprintValueService();
+    FingerprintValueService invService = invalidationValueService.get();
+    return invService != null ? invService : getFingerprintValueService();
   }
 
   @Override
@@ -312,6 +333,7 @@ public class SkycacheDeps implements SkycacheWriterDepsProvider, SkycacheReaderD
     if (fingerprintValueService == null) {
       return null;
     }
+    KeyValueWriter fileInvalidationWriter = getFileInvalidationWriter();
     ObjectCodecs codecs = getObjectCodecs();
     FileOpNodeMemoizingLookup fileOp = Preconditions.checkNotNull(getFileOpNodes());
 
@@ -320,6 +342,7 @@ public class SkycacheDeps implements SkycacheWriterDepsProvider, SkycacheReaderD
         skycacheUploadClient =
             new SkycacheUploadClient(
                 fingerprintValueService,
+                fileInvalidationWriter != null ? fileInvalidationWriter : fingerprintValueService,
                 codecs,
                 frontierNodeVersion,
                 graph,

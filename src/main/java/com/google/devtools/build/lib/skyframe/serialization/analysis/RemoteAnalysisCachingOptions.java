@@ -187,4 +187,36 @@ public abstract class RemoteAnalysisCachingOptions extends OptionsBase {
       effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
       help = "Maximum number of entries in the Skycache serialization cache. -1 means unbounded.")
   public abstract int getSerializationCacheMaxSize();
+
+  @Option(
+      name = "experimental_local_skycache_dir",
+      defaultValue = "",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
+      help =
+          "Directory path for the persistent local/shared OSS Skycache backend (disk KV store,"
+              + " Git/filesystem invalidation, and baseline metadata). Safe to share across local"
+              + " worktrees and flag switches.")
+  public abstract String getLocalSkycacheDir();
+
+  @Option(
+      name = "experimental_skycache_baseline_commit",
+      defaultValue = "",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
+      help =
+          "Optional explicit Git commit SHA to use as the Skycache baseline snapshot in download"
+              + " mode (e.g., for PR merge queue builds against a primed base commit).")
+  public abstract String getSkycacheBaselineCommit();
+
+  @Option(
+      name = "experimental_skycache_allow_dirty_upload",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
+      help =
+          "If true, allows Skycache upload mode from a dirty Git working tree by fingerprinting"
+              + " the exact dirty state. Only recommended for single-user local flag-toggle"
+              + " workflows.")
+  public abstract boolean getSkycacheAllowDirtyUpload();
 }
