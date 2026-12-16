@@ -24,6 +24,7 @@ import com.google.devtools.build.lib.analysis.BlazeVersionInfo;
 import com.google.devtools.build.lib.concurrent.safeexecutor.SafeExecutor;
 import com.google.devtools.build.lib.concurrent.safeexecutor.SafeExecutorOwner;
 import com.google.devtools.build.lib.events.Event;
+import com.google.devtools.build.lib.events.EventHandler;
 import com.google.devtools.build.lib.runtime.CommandEnvironment;
 import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
 import com.google.devtools.build.lib.server.FailureDetails.RemoteAnalysisCaching;
@@ -34,12 +35,14 @@ import com.google.devtools.build.lib.skyframe.serialization.InMemoryFingerprintV
 import com.google.devtools.build.lib.skyframe.serialization.SkycacheMetadataParams;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.ClientId.SnapshotClientId;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.LocalDiskFingerprintValueStore.DirIdentity;
+import com.google.devtools.build.lib.skyframe.serialization.analysis.LocalDiskFingerprintValueStore.StoreLock;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.LocalSkycacheMetadataStore.BaselineRecord;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.LocalSkycacheMetadataStore.UploadContext;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.LocalSkycacheWorkspaceState.GitContext;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.LocalSkycacheWorkspaceState.WorkspaceDiff;
 import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.util.DetailedExitCode;
+import com.google.devtools.build.lib.util.StringEncoding;
 import com.google.devtools.build.lib.versioning.LongVersionGetter;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.Root;
@@ -134,6 +137,7 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
 
       ensureStoreInitialized(baseIdentity, localIdentity);
       diskStore.abortAllStaging();
+      diskStore.clearUploadKeyTracking();
       diskStore.resetStats();
 
       GitContext gitCtx = LocalSkycacheWorkspaceState.inspectGitContext(workspaceRoot);
@@ -185,6 +189,13 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
 
         // Refresh chunks before upload deduplication check.
         diskStore.refreshChunks();
+
+        int maxChunksMb = options.getLocalSkycacheMaxChunksMb();
+        boolean gcEnabled =
+            maxChunksMb > 0 && !mode.isRetrievalEnabled() && !diskStore.hasBaseStore();
+        if (gcEnabled) {
+          diskStore.beginUploadKeyTracking();
+        }
 
         // C1: Namespace all invalidation records strictly by full 256-bit snapshotDigest!
         activeInvalidationStore =
@@ -248,36 +259,21 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
                   return true;
                 },
                 activeStoreForUpload::acquireExclusiveStoreLock,
-                () -> {
-                  int compactThreshold = options.getLocalSkycacheCompactThreshold();
-                  if (compactThreshold <= 0
-                      || activeStoreForUpload.hasBaseStore()
-                      || activeStoreForUpload.getLoadedChunkSegmentNames().size()
-                          < compactThreshold) {
-                    return;
+                manifestFileId -> {
+                  if (gcEnabled) {
+                    activeStoreForUpload.writeLiveKeysFile(manifestFileId);
                   }
-                  try {
-                    LocalDiskFingerprintValueStore.CompactionStats stats =
-                        activeStoreForUpload.compact(
-                            localMetadataStore, options.getLocalSkycacheRetainBaselines());
-                    env.getReporter()
-                        .handle(
-                            Event.info(
-                                String.format(
-                                    "Local Skycache v5 compacted: chunks %d -> %d, invCompacted=%d,"
-                                        + " manifestsPruned=%d, invPruned=%d",
-                                    stats.chunkSegmentsBefore(),
-                                    stats.chunkSegmentsAfter(),
-                                    stats.invNamespacesCompacted(),
-                                    stats.manifestsPruned(),
-                                    stats.invDirsPruned())));
-                  } catch (IOException compactErr) {
-                    env.getReporter()
-                        .handle(
-                            Event.warn(
-                                "Local Skycache v5 post-upload compaction skipped: "
-                                    + compactErr.getMessage()));
-                  }
+                },
+                manifestFileId -> {
+                  runPostPublishMaintenance(
+                      activeStoreForUpload,
+                      localMetadataStore,
+                      manifestFileId,
+                      gcEnabled,
+                      maxChunksMb,
+                      options.getLocalSkycacheCompactThreshold(),
+                      options.getLocalSkycacheRetainBaselines(),
+                      env.getReporter());
                 });
         localMetadataStore.setCurrentUploadContext(uploadCtx);
 
@@ -308,82 +304,138 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
         return new PreparedSession(false, IntVersion.of(evalVersion), clientId);
       }
 
-      // Download mode: select the best compatible verified baseline across local + read-only base.
-      WorkspaceDiff headDiff =
-          LocalSkycacheWorkspaceState.computeDiffFromBaseline(
-              workspaceRoot, headCommit, outputBase, execRoot);
-      String currentDirtyHash = headDiff.isEmpty() ? null : headDiff.diffFingerprint();
-
-      List<BaselineRecord> allBaselines = new ArrayList<>();
-      if (localMetadataStore != null) {
-        allBaselines.addAll(localMetadataStore.listBaselines());
-      }
-      if (baseMetadataStore != null) {
-        // Base layer baselines must be standalone (never require a third lower layer).
-        for (BaselineRecord baseRec : baseMetadataStore.listBaselines()) {
-          if (baseRec.requiredBaseStoreId().isEmpty()) {
-            allBaselines.add(baseRec);
-          }
-        }
-      }
-
-      // Refresh chunks AFTER listing baseline manifests so any segment published immediately
-      // before a selected manifest is guaranteed visible and reflected in loaded base segments.
-      diskStore.refreshChunks();
-
-      String activeBaseStoreId =
-          diskStore.isReadOnly() ? diskStore.getStoreId() : diskStore.getBaseStoreId();
-      ImmutableList<String> activeBaseChunkSegments =
-          diskStore.isReadOnly()
-              ? diskStore.getLoadedChunkSegmentNames()
-              : diskStore.getBaseLoadedChunkSegmentNames();
-      List<BaselineRecord> rankedBaselines =
-          LocalSkycacheMetadataStore.rankCompatibleBaselines(
-              allBaselines,
-              bazelVersion,
-              configAndStarlarkHash,
-              externalEnvHash,
-              workspacePrefix,
-              useFakeStampData,
-              headCommit,
-              options.getSkycacheBaselineCommit(),
-              currentDirtyHash,
-              activeBaseStoreId,
-              activeBaseChunkSegments);
-
+      // Download mode: pin baseline manifest + chunk mappings + invalidation mappings atomically
+      // under shared v5/gc.lock so concurrent destructive GC cannot unlink a selected generation
+      // mid-selection. Retries up to 3 times if a selected manifest disappears between ranking and
+      // pinning.
       BaselineRecord baseline = null;
       WorkspaceDiff diffFromBaseline = null;
-      for (BaselineRecord candidate : rankedBaselines) {
-        if (!candidate.clean()) {
-          baseline = candidate;
-          diffFromBaseline =
-              new WorkspaceDiff(
-                  ImmutableSet.of(),
-                  ImmutableSet.of(),
-                  ImmutableSet.of(),
-                  candidate.dirtyStateHash());
+      FingerprintValueStore invStore = null;
+      for (int attempt = 0; attempt < 3; attempt++) {
+        List<BaselineRecord> allBaselines = new ArrayList<>();
+        String activeBaseStoreId;
+        ImmutableList<String> activeBaseChunkSegments;
+        try (StoreLock ignoredSharedLock = diskStore.acquireSharedStoreLock()) {
+          if (localMetadataStore != null) {
+            allBaselines.addAll(localMetadataStore.listBaselines());
+          }
+          if (baseMetadataStore != null) {
+            // Base layer baselines must be standalone (never require a third lower layer).
+            for (BaselineRecord baseRec : baseMetadataStore.listBaselines()) {
+              if (baseRec.requiredBaseStoreId().isEmpty()) {
+                allBaselines.add(baseRec);
+              }
+            }
+          }
+          // Refresh chunks AFTER listing baseline manifests under shared lock so any segment
+          // published immediately before a listed manifest is visible.
+          diskStore.refreshChunks();
+          activeBaseStoreId =
+              diskStore.isReadOnly() ? diskStore.getStoreId() : diskStore.getBaseStoreId();
+          activeBaseChunkSegments =
+              diskStore.isReadOnly()
+                  ? diskStore.getLoadedChunkSegmentNames()
+                  : diskStore.getBaseLoadedChunkSegmentNames();
+        }
+
+        boolean hasDirtyBaseline = false;
+        for (BaselineRecord rec : allBaselines) {
+          if (!rec.clean()) {
+            hasDirtyBaseline = true;
+            break;
+          }
+        }
+        String currentDirtyHash = null;
+        if (hasDirtyBaseline) {
+          WorkspaceDiff headDiff =
+              LocalSkycacheWorkspaceState.computeDiffFromBaseline(
+                  workspaceRoot, headCommit, outputBase, execRoot);
+          currentDirtyHash = headDiff.isEmpty() ? null : headDiff.diffFingerprint();
+        }
+
+        List<BaselineRecord> rankedBaselines =
+            LocalSkycacheMetadataStore.rankCompatibleBaselines(
+                allBaselines,
+                bazelVersion,
+                configAndStarlarkHash,
+                externalEnvHash,
+                workspacePrefix,
+                useFakeStampData,
+                headCommit,
+                options.getSkycacheBaselineCommit(),
+                currentDirtyHash,
+                activeBaseStoreId,
+                activeBaseChunkSegments);
+
+        BaselineRecord candidateSelected = null;
+        WorkspaceDiff candidateDiff = null;
+        for (BaselineRecord candidate : rankedBaselines) {
+          if (!candidate.clean()) {
+            candidateSelected = candidate;
+            candidateDiff =
+                new WorkspaceDiff(
+                    ImmutableSet.of(),
+                    ImmutableSet.of(),
+                    ImmutableSet.of(),
+                    candidate.dirtyStateHash());
+            break;
+          }
+          try {
+            candidateDiff =
+                LocalSkycacheWorkspaceState.computeDiffFromBaseline(
+                    workspaceRoot, candidate.baseCommitSha(), outputBase, execRoot);
+            candidateSelected = candidate;
+            break;
+          } catch (IOException candidateErr) {
+            env.getReporter()
+                .handle(
+                    Event.warn(
+                        String.format(
+                            "Local Skycache v2 download: skipping unusable baseline %s (%s)",
+                            candidate
+                                .baseCommitSha()
+                                .substring(0, Math.min(12, candidate.baseCommitSha().length())),
+                            candidateErr.getMessage())));
+          }
+        }
+
+        if (candidateSelected == null || candidateDiff == null) {
+          baseline = null;
+          diffFromBaseline = null;
           break;
         }
-        try {
-          diffFromBaseline =
-              LocalSkycacheWorkspaceState.computeDiffFromBaseline(
-                  workspaceRoot, candidate.baseCommitSha(), outputBase, execRoot);
-          baseline = candidate;
+
+        // Re-verify manifest presence under shared lock and pin chunk + invalidation mappings
+        // together before releasing shared protection.
+        try (StoreLock ignoredSharedLock = diskStore.acquireSharedStoreLock()) {
+          boolean stillExists =
+              (localMetadataStore != null
+                      && localMetadataStore.manifestExists(candidateSelected.manifestFileId()))
+                  || (baseMetadataStore != null
+                      && baseMetadataStore.manifestExists(candidateSelected.manifestFileId()));
+          if (!stillExists) {
+            continue;
+          }
+          diskStore.refreshChunks();
+          if (!candidateSelected.requiredBaseStoreId().isEmpty()) {
+            ImmutableList<String> curBaseSegs =
+                diskStore.isReadOnly()
+                    ? diskStore.getLoadedChunkSegmentNames()
+                    : diskStore.getBaseLoadedChunkSegmentNames();
+            if (!curBaseSegs.containsAll(candidateSelected.requiredBaseChunkSegments())) {
+              continue;
+            }
+          }
+          invStore =
+              diskStore.scopedInvalidationStore(
+                  candidateSelected.snapshotDigest(), /* returnNullOnMissing= */ true);
+          baseline = candidateSelected;
+          diffFromBaseline = candidateDiff;
           break;
-        } catch (IOException candidateErr) {
-          env.getReporter()
-              .handle(
-                  Event.warn(
-                      String.format(
-                          "Local Skycache v2 download: skipping unusable baseline %s (%s)",
-                          candidate
-                              .baseCommitSha()
-                              .substring(0, Math.min(12, candidate.baseCommitSha().length())),
-                          candidateErr.getMessage())));
         }
       }
 
-      if (baseline == null || diffFromBaseline == null) {
+      if (baseline == null || diffFromBaseline == null || invStore == null) {
         // M1: Explicitly disable Skycache reuse (never fall back to hitting another baseline!).
         clearLocalState();
         env.getReporter()
@@ -401,9 +453,6 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
       }
 
       VersionedChanges versionedChanges = diffFromBaseline.toVersionedChanges();
-      FingerprintValueStore invStore =
-          diskStore.scopedInvalidationStore(
-              baseline.snapshotDigest(), /* returnNullOnMissing= */ true);
       activeInvalidationStore = invStore;
       analysisCacheClient =
           new LocalSkycacheAnalysisCacheClient(
@@ -414,12 +463,13 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
               versionedChanges,
               baseline);
 
+      String buildDefSummary = summarizeBuildDefChanges(diffFromBaseline);
       env.getReporter()
           .handle(
               Event.info(
                   String.format(
                       "Local Skycache v2 download: %s baseline=%s snapshot=%s head=%s"
-                          + " diffFiles=%d (inPlace=%d, structural=%d)",
+                          + " diffFiles=%d (inPlace=%d, structural=%d)%s",
                       describeDirs,
                       baseline
                           .baseCommitSha()
@@ -428,7 +478,8 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
                       headCommit.substring(0, Math.min(12, headCommit.length())),
                       diffFromBaseline.totalChangedFiles(),
                       diffFromBaseline.modifiedInPlaceInternalPaths().size(),
-                      diffFromBaseline.structuralOrUntrackedInternalPaths().size())));
+                      diffFromBaseline.structuralOrUntrackedInternalPaths().size(),
+                      buildDefSummary)));
 
       Optional<ClientId> clientId =
           Optional.of(
@@ -530,6 +581,190 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
     if (localMetadataStore != null) {
       localMetadataStore.setCurrentUploadContext(null);
     }
+  }
+
+  static void runPostPublishMaintenance(
+      LocalDiskFingerprintValueStore store,
+      LocalSkycacheMetadataStore metaStore,
+      String manifestFileId,
+      boolean gcEnabled,
+      int maxChunksMb,
+      int compactThreshold,
+      int retainBaselines,
+      @Nullable EventHandler reporter) {
+    if (store.hasBaseStore()) {
+      return;
+    }
+    try {
+      int effectiveRetain = gcEnabled ? Math.max(2, retainBaselines) : retainBaselines;
+      long maxChunksBytes = gcEnabled ? (long) maxChunksMb * 1024L * 1024L : 0L;
+      long chunkBytesBefore = store.getLoadedChunkTotalBytes();
+      if (gcEnabled && chunkBytesBefore > maxChunksBytes) {
+        LocalDiskFingerprintValueStore.CompactionStats stats =
+            store.compactWithLiveChunkGc(metaStore, manifestFileId, /* retainManifests= */ 2);
+        long chunkBytesAfter = store.getLoadedChunkTotalBytes();
+        if (stats.chunksRewritten()) {
+          if (reporter != null) {
+            reporter.handle(
+                Event.info(
+                    String.format(
+                        "Local Skycache v5 GC compacted: chunks %d -> %d"
+                            + " (%.1f MB -> %.1f MB, manifestsPruned=%d,"
+                            + " invPruned=%d)",
+                        stats.chunkSegmentsBefore(),
+                        stats.chunkSegmentsAfter(),
+                        chunkBytesBefore / (1024.0 * 1024.0),
+                        chunkBytesAfter / (1024.0 * 1024.0),
+                        stats.manifestsPruned(),
+                        stats.invDirsPruned())));
+          }
+          return;
+        }
+      }
+
+      if (compactThreshold > 0 && store.getLoadedChunkSegmentNames().size() >= compactThreshold) {
+        LocalDiskFingerprintValueStore.CompactionStats stats =
+            store.compact(metaStore, effectiveRetain);
+        if (reporter != null) {
+          reporter.handle(
+              Event.info(
+                  String.format(
+                      "Local Skycache v5 compacted: chunks %d -> %d,"
+                          + " invCompacted=%d, manifestsPruned=%d, invPruned=%d",
+                      stats.chunkSegmentsBefore(),
+                      stats.chunkSegmentsAfter(),
+                      stats.invNamespacesCompacted(),
+                      stats.manifestsPruned(),
+                      stats.invDirsPruned())));
+        }
+        return;
+      }
+      if (gcEnabled) {
+        // Bound retained manifests + v5/live/*.keys sidecars even on fully deduplicated uploads
+        // that stay below chunk-GC and segment-count thresholds.
+        store.pruneExcessManifestsAndLiveKeys(metaStore, effectiveRetain);
+      }
+    } catch (IOException compactErr) {
+      if (reporter != null) {
+        reporter.handle(
+            Event.warn(
+                "Local Skycache v5 post-upload compaction skipped: " + compactErr.getMessage()));
+      }
+    } finally {
+      store.clearUploadKeyTracking();
+    }
+  }
+
+  static final int MAX_BUILD_DEF_SUMMARY_CHARS = 256;
+
+  static String summarizeBuildDefChanges(WorkspaceDiff diff) {
+    List<String> defs = new ArrayList<>();
+    for (String p : diff.modifiedInPlaceInternalPaths()) {
+      if (isBuildDefinitionPath(p)) {
+        defs.add(p);
+      }
+    }
+    for (String p : diff.structuralOrUntrackedInternalPaths()) {
+      if (isBuildDefinitionPath(p)) {
+        defs.add(p);
+      }
+    }
+    if (defs.isEmpty()) {
+      return "";
+    }
+    defs.sort(String::compareTo);
+    int limit = Math.min(5, defs.size());
+    StringBuilder sb = new StringBuilder(" buildDefs=[");
+    int rendered = 0;
+    for (int i = 0; i < limit; i++) {
+      String unicode = StringEncoding.internalToUnicode(defs.get(i));
+      String sep = rendered > 0 ? ", " : "";
+      int suffixReserve =
+          defs.size() > (rendered + 1)
+              ? (", +" + (defs.size() - rendered - 1) + " more]").length()
+              : 1;
+      int maxEntryChars = MAX_BUILD_DEF_SUMMARY_CHARS - sb.length() - sep.length() - suffixReserve;
+      if (rendered > 0 && maxEntryChars < 12) {
+        break;
+      }
+      sb.append(sep);
+      boolean truncated = appendEscapedPathBounded(sb, unicode, Math.max(8, maxEntryChars));
+      rendered++;
+      if (truncated) {
+        break;
+      }
+    }
+    if (defs.size() > rendered) {
+      sb.append(", +").append(defs.size() - rendered).append(" more");
+    }
+    sb.append(']');
+    return sb.toString();
+  }
+
+  /**
+   * Appends {@code path} with ASCII/Unicode control, format, bidi, line/paragraph separator, and
+   * delimiter code points escaped, truncating atomically at complete code-point/escape-token
+   * boundaries without ever splitting a surrogate pair or escape sequence.
+   *
+   * @return {@code true} if the path was truncated with {@code "..."}.
+   */
+  private static boolean appendEscapedPathBounded(StringBuilder dst, String path, int maxChars) {
+    int startLen = dst.length();
+    int safeTruncateLen = startLen;
+    int i = 0;
+    while (i < path.length()) {
+      int cp = path.codePointAt(i);
+      int cpChars = Character.charCount(cp);
+      String token = escapeCodePoint(cp);
+      if ((dst.length() - startLen) + token.length() > maxChars) {
+        dst.setLength(safeTruncateLen);
+        dst.append("...");
+        return true;
+      }
+      dst.append(token);
+      if ((dst.length() - startLen) + 3 <= maxChars) {
+        safeTruncateLen = dst.length();
+      }
+      i += cpChars;
+    }
+    return false;
+  }
+
+  private static String escapeCodePoint(int cp) {
+    if (cp == '\\') {
+      return "\\\\";
+    } else if (cp == '\n') {
+      return "\\n";
+    } else if (cp == '\r') {
+      return "\\r";
+    } else if (cp == '\t') {
+      return "\\t";
+    } else if (cp == ',' || cp == '[' || cp == ']') {
+      return "\\" + (char) cp;
+    }
+    int type = Character.getType(cp);
+    if (Character.isISOControl(cp)
+        || type == Character.CONTROL
+        || type == Character.FORMAT
+        || type == Character.LINE_SEPARATOR
+        || type == Character.PARAGRAPH_SEPARATOR
+        || type == Character.SURROGATE
+        || type == Character.UNASSIGNED) {
+      return cp <= 0xFFFF
+          ? String.format("\\u%04x", cp)
+          : String.format("\\U%08x", cp);
+    }
+    return new String(Character.toChars(cp));
+  }
+
+  private static boolean isBuildDefinitionPath(String path) {
+    int slash = path.lastIndexOf('/');
+    String base = slash >= 0 ? path.substring(slash + 1) : path;
+    return base.equals("BUILD")
+        || base.equals("BUILD.bazel")
+        || base.endsWith(".bzl")
+        || base.equals("MODULE.bazel")
+        || base.equals(".bazelrc");
   }
 
   private static AbruptExitException fail(String message) {

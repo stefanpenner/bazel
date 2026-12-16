@@ -127,25 +127,25 @@ public final class LocalDiskFingerprintValueStoreTest {
     }
 
     // 1. Truncated segment (< 20 bytes) throws IOException.
-    Path truncated = chunksDir.resolve("seg-0001.pack");
+    Path truncated = chunksDir.resolve("seg-00000000-0000-0000-0000-000000000001.pack");
     Files.write(truncated, new byte[] {1, 2, 3, 4});
     assertThrows(IOException.class, () -> new LocalDiskFingerprintValueStore(cacheDir));
     Files.delete(truncated);
 
     // 2. Corrupt index CRC32 throws IOException.
-    Path badCrc = chunksDir.resolve("seg-0002.pack");
+    Path badCrc = chunksDir.resolve("seg-00000000-0000-0000-0000-000000000002.pack");
     writeRawSegment(badCrc, key("k"), "abc".getBytes(UTF_8), 0L, 3, /* corruptIndexCrc= */ true);
     assertThrows(IOException.class, () -> new LocalDiskFingerprintValueStore(cacheDir));
     Files.delete(badCrc);
 
     // 3. Negative valLen in valid-CRC index throws IOException (not NegativeArraySizeException).
-    Path negLen = chunksDir.resolve("seg-0003.pack");
+    Path negLen = chunksDir.resolve("seg-00000000-0000-0000-0000-000000000003.pack");
     writeRawSegment(negLen, key("k"), "abc".getBytes(UTF_8), 0L, -5, /* corruptIndexCrc= */ false);
     assertThrows(IOException.class, () -> new LocalDiskFingerprintValueStore(cacheDir));
     Files.delete(negLen);
 
     // 4. Out-of-bounds offset/length throws IOException (not OOM or IllegalArgumentException).
-    Path oob = chunksDir.resolve("seg-0004.pack");
+    Path oob = chunksDir.resolve("seg-00000000-0000-0000-0000-000000000004.pack");
     writeRawSegment(
         oob, key("k"), "abc".getBytes(UTF_8), 2L, Integer.MAX_VALUE, /* corruptIndexCrc= */ false);
     assertThrows(IOException.class, () -> new LocalDiskFingerprintValueStore(cacheDir));
@@ -1077,14 +1077,14 @@ public final class LocalDiskFingerprintValueStoreTest {
     try (LocalDiskFingerprintValueStore init = new LocalDiskFingerprintValueStore(zstdBadDir)) {
       zstdChunks = init.getV2Root().resolve("chunks");
     }
-    Path badFrame = zstdChunks.resolve("seg-bad-zstd.pack");
+    Path badFrame = zstdChunks.resolve("seg-00000000-0000-0000-0000-000000000005.pack");
     writeRawZstdSegment(badFrame, key("zk"), new byte[] {1, 2, 3, 4, 5}, /* rawLen= */ 10);
     try (LocalDiskFingerprintValueStore reader = new LocalDiskFingerprintValueStore(zstdBadDir)) {
       assertThrows(IOException.class, () -> reader.get(key("zk")));
     }
     Files.delete(badFrame);
 
-    Path oversizedStored = zstdChunks.resolve("seg-oversized-zstd.pack");
+    Path oversizedStored = zstdChunks.resolve("seg-00000000-0000-0000-0000-000000000006.pack");
     writeRawZstdSegment(oversizedStored, key("zk"), new byte[] {1, 2, 3, 4, 5, 6}, /* rawLen= */ 3);
     assertThrows(IOException.class, () -> new LocalDiskFingerprintValueStore(zstdBadDir));
     Files.delete(oversizedStored);
@@ -1186,6 +1186,7 @@ public final class LocalDiskFingerprintValueStoreTest {
                 return true;
               },
               writerA::acquireExclusiveStoreLock,
+              null,
               null));
       assertThat(
               metaA.addTopLevelTargets(
@@ -1555,6 +1556,918 @@ public final class LocalDiskFingerprintValueStoreTest {
     }
   }
 
+  @Test
+  public void markAndSweepChunkGcShrinksSingleSegmentPackAndPrunesMismatchedConfigs()
+      throws Exception {
+    Path cacheDir = tempFolder.newFolder("v5_chunk_gc").toPath();
+    String extHash = "abababababababababababababababababababababababababababababababab";
+    String c1 = "1111111111111111111111111111111111111111";
+    String c2 = "2222222222222222222222222222222222222222";
+    String snap1 = LocalSkycacheWorkspaceState.computeSnapshotDigest(c1, "", extHash, null);
+    String snap2 = LocalSkycacheWorkspaceState.computeSnapshotDigest(c2, "", extHash, null);
+
+    byte[] deadBig = new byte[200 * 1024];
+    new java.util.Random(7L).nextBytes(deadBig);
+    byte[] sharedVal = "shared-live-chunk".getBytes(UTF_8);
+    byte[] snap2Val = "snap2-live-chunk".getBytes(UTF_8);
+
+    try (LocalDiskFingerprintValueStore store = new LocalDiskFingerprintValueStore(cacheDir)) {
+      LocalSkycacheMetadataStore meta = new LocalSkycacheMetadataStore(store.getV2Root());
+
+      // Baseline 1: deadBig + sharedVal (legacy manifest without live keys).
+      assertThat(store.put(key("dead-k"), deadBig).get()).isTrue();
+      assertThat(store.put(key("shared-k"), sharedVal).get()).isTrue();
+      assertThat(
+              store.scopedInvalidationStore(snap1, false).put(key("i1"), "d1".getBytes(UTF_8)).get())
+          .isTrue();
+      store.flushAllSegments();
+      publishManifest(meta, snap1, c1, extHash, "cfg-1");
+
+      // Baseline 2 (tracked upload for cfg-1): deduplicates shared-k and writes snap2-k, then
+      // compact into a SINGLE pack BEFORE GC so GC actually exercises single-segment sweeping!
+      Thread.sleep(5);
+      store.beginUploadKeyTracking();
+      assertThat(store.put(key("shared-k"), sharedVal).get()).isFalse();
+      assertThat(store.put(key("snap2-k"), snap2Val).get()).isTrue();
+      assertThat(
+              store.scopedInvalidationStore(snap2, false).put(key("i2"), "d2".getBytes(UTF_8)).get())
+          .isTrue();
+      String m2Id =
+          publishManifestWithLiveKeys(
+              store, meta, snap2, c2, extHash, "cfg-1", ImmutableList.of("//..."));
+      // Also publish a DIFFERENT config manifest (cfg-2) for snap2 without live keys.
+      publishManifest(meta, snap2, c2, extHash, "cfg-2");
+
+      // Compact into 1 oversized pack (> 200 KiB) BEFORE triggering mark-and-sweep GC!
+      store.compact(null, 0);
+      assertThat(store.getLoadedChunkSegmentNames()).hasSize(1);
+      long bytesBeforeGc = store.getLoadedChunkTotalBytes();
+      assertThat(bytesBeforeGc).isGreaterThan(190 * 1024L);
+      // Upload key tracker must already have been released to null after writeLiveKeysFile().
+      assertThat(store.hasUploadKeyTrackerForTesting()).isFalse();
+
+      // 1. Fail-closed check: if metaDir sync fails, GC must abort BEFORE touching chunks or inv/!
+      Path metaDir = store.getV2Root().resolve("metadata");
+      LocalDiskFingerprintValueStore.setDirectorySyncerForTesting(
+          dir -> {
+            if (dir.equals(metaDir)) {
+              throw new IOException("Injected metaDir sync failure during chunk GC");
+            }
+          });
+      try {
+        assertThrows(IOException.class, () -> store.compactWithLiveChunkGc(meta, m2Id, 2));
+        assertThat(store.getRawBytesOrNull(key("dead-k").toBytes())).isEqualTo(deadBig);
+        assertThat(Files.isDirectory(store.getV2Root().resolve("inv").resolve(snap1))).isTrue();
+      } finally {
+        LocalDiskFingerprintValueStore.setDirectorySyncerForTesting(null);
+      }
+
+      // 2. Successful single-segment GC shrinks 1 oversized pack -> 1 small pack, drops dead-k,
+      //    keeps shared-k + snap2-k, prunes snap1 AND cfg-2 manifests, and deletes v5/inv/<snap1>!
+      LocalDiskFingerprintValueStore.CompactionStats stats =
+          store.compactWithLiveChunkGc(meta, m2Id, 2);
+      assertThat(stats.chunksRewritten()).isTrue();
+      assertThat(stats.chunkSegmentsBefore()).isEqualTo(1);
+      assertThat(stats.chunkSegmentsAfter()).isEqualTo(1);
+      assertThat(stats.invDirsPruned()).isEqualTo(1);
+      assertThat(store.getLoadedChunkTotalBytes()).isLessThan(16 * 1024L);
+      assertThat(store.getRawBytesOrNull(key("dead-k").toBytes())).isNull();
+      assertThat(store.get(key("shared-k")).get()).isEqualTo(sharedVal);
+      assertThat(store.get(key("snap2-k")).get()).isEqualTo(snap2Val);
+      assertThat(Files.exists(store.getV2Root().resolve("inv").resolve(snap1))).isFalse();
+      assertThat(Files.isDirectory(store.getV2Root().resolve("inv").resolve(snap2))).isTrue();
+      List<LocalSkycacheMetadataStore.BaselineRecord> remaining = meta.listBaselines();
+      assertThat(remaining).hasSize(1);
+      assertThat(remaining.get(0).manifestFileId()).isEqualTo(m2Id);
+    }
+  }
+
+  @Test
+  public void crossProcessGcAndReinsertionRejectStaleLocalDedupOnFlush() throws Exception {
+    Path cacheDir = tempFolder.newFolder("v5_xproc_dedup_gc").toPath();
+    String extHash = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    String c1 = "1111111111111111111111111111111111111111";
+    String c2 = "2222222222222222222222222222222222222222";
+    String snap1 = LocalSkycacheWorkspaceState.computeSnapshotDigest(c1, "", extHash, null);
+    String snap2 = LocalSkycacheWorkspaceState.computeSnapshotDigest(c2, "", extHash, null);
+    KeyBytesProvider keyK = key("shared-chunk-K");
+    byte[] valA = "payload-A".getBytes(UTF_8);
+    byte[] valB = "payload-B-different".getBytes(UTF_8);
+
+    // Seed K -> A in seg-1 via initial upload.
+    try (LocalDiskFingerprintValueStore seed = new LocalDiskFingerprintValueStore(cacheDir)) {
+      LocalSkycacheMetadataStore meta = new LocalSkycacheMetadataStore(seed.getV2Root());
+      seed.beginUploadKeyTracking();
+      assertThat(seed.put(keyK, valA).get()).isTrue();
+      publishManifestWithLiveKeys(
+          seed, meta, snap1, c1, extHash, "cfg-1", ImmutableList.of("//a"));
+    }
+
+    // 1. Process A deduplicates K -> A (all-deduplicated path!), then Process B sweeps K via GC.
+    //    Process A's flush MUST fail closed rather than publishing a dangling manifest!
+    try (LocalDiskFingerprintValueStore procA = new LocalDiskFingerprintValueStore(cacheDir);
+        LocalDiskFingerprintValueStore procB = new LocalDiskFingerprintValueStore(cacheDir)) {
+      LocalSkycacheMetadataStore metaB = new LocalSkycacheMetadataStore(procB.getV2Root());
+      assertThat(procA.put(keyK, valA).get()).isFalse();
+
+      Thread.sleep(5);
+      procB.beginUploadKeyTracking();
+      assertThat(procB.put(key("only-B"), "val-B".getBytes(UTF_8)).get()).isTrue();
+      String mBId =
+          publishManifestWithLiveKeys(
+              procB, metaB, snap2, c2, extHash, "cfg-1", ImmutableList.of("//b"));
+      procB.compactWithLiveChunkGc(metaB, mBId, /* retainManifests= */ 1);
+      assertThat(procB.getRawBytesOrNull(keyK.toBytes())).isNull();
+
+      IOException ex = assertThrows(IOException.class, procA::flushAllSegments);
+      assertThat(ex.getMessage()).contains("Local chunk segment used for deduplication vanished");
+    }
+
+    // 2. Sweep + reinsertion of DIFFERENT payload B under the same key K:
+    //    Process A deduplicates K -> A, Process B sweeps K, Process C inserts K -> B.
+    //    Process A MUST STILL fail closed on flush rather than accepting replacement payload B!
+    KeyBytesProvider keyK2 = key("reused-key-K2");
+    try (LocalDiskFingerprintValueStore seed2 = new LocalDiskFingerprintValueStore(cacheDir)) {
+      assertThat(seed2.put(keyK2, valA).get()).isTrue();
+      seed2.flushAllSegments();
+    }
+    try (LocalDiskFingerprintValueStore procA = new LocalDiskFingerprintValueStore(cacheDir);
+        LocalDiskFingerprintValueStore procB = new LocalDiskFingerprintValueStore(cacheDir);
+        LocalDiskFingerprintValueStore procC = new LocalDiskFingerprintValueStore(cacheDir)) {
+      LocalSkycacheMetadataStore metaB = new LocalSkycacheMetadataStore(procB.getV2Root());
+      assertThat(procA.put(keyK2, valA).get()).isFalse();
+
+      // Process B sweeps K2 via GC.
+      Thread.sleep(5);
+      procB.beginUploadKeyTracking();
+      assertThat(procB.put(key("only-B2"), "val-B2".getBytes(UTF_8)).get()).isTrue();
+      String mB2Id =
+          publishManifestWithLiveKeys(
+              procB, metaB, snap2, c2, extHash, "cfg-1", ImmutableList.of("//b2"));
+      procB.compactWithLiveChunkGc(metaB, mB2Id, /* retainManifests= */ 1);
+
+      // Process C reinserts K2 with DIFFERENT payload valB!
+      procC.refreshChunks();
+      assertThat(procC.put(keyK2, valB).get()).isTrue();
+      procC.flushAllSegments();
+
+      // Process A MUST fail closed because its deduplicated local segment vanished!
+      IOException ex = assertThrows(IOException.class, procA::flushAllSegments);
+      assertThat(ex.getMessage()).contains("Local chunk segment used for deduplication vanished");
+    }
+  }
+
+  @Test
+  public void repeatedUploadsSameSnapshotPruneSupersededManifestAndPreserveClosure()
+      throws Exception {
+    Path cacheDir = tempFolder.newFolder("v5_same_snap_gc").toPath();
+    String extHash = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    String c1 = "1111111111111111111111111111111111111111";
+    String snap = LocalSkycacheWorkspaceState.computeSnapshotDigest(c1, "", extHash, null);
+
+    try (LocalDiskFingerprintValueStore store = new LocalDiskFingerprintValueStore(cacheDir)) {
+      LocalSkycacheMetadataStore meta = new LocalSkycacheMetadataStore(store.getV2Root());
+
+      // Upload A: //a -> chunkA
+      store.beginUploadKeyTracking();
+      assertThat(store.put(key("chunk-A"), "val-A".getBytes(UTF_8)).get()).isTrue();
+      String mA =
+          publishManifestWithLiveKeys(
+              store, meta, snap, c1, extHash, "cfg-1", ImmutableList.of("//a"));
+      Thread.sleep(5);
+
+      // Upload B: //b -> chunkB (same snapshot + config!)
+      store.beginUploadKeyTracking();
+      assertThat(store.put(key("chunk-B"), "val-B".getBytes(UTF_8)).get()).isTrue();
+      String mB =
+          publishManifestWithLiveKeys(
+              store, meta, snap, c1, extHash, "cfg-1", ImmutableList.of("//b"));
+      Thread.sleep(5);
+
+      // Upload C: //c -> chunkC (same snapshot + config!)
+      store.beginUploadKeyTracking();
+      assertThat(store.put(key("chunk-C"), "val-C".getBytes(UTF_8)).get()).isTrue();
+      String mC =
+          publishManifestWithLiveKeys(
+              store, meta, snap, c1, extHash, "cfg-1", ImmutableList.of("//c"));
+
+      // Run GC retaining 2 newest manifests: MUST keep mC + mB, durably prune mA, sweep chunk-A,
+      // and preserve 100% of chunk-B + chunk-C!
+      LocalDiskFingerprintValueStore.CompactionStats stats =
+          store.compactWithLiveChunkGc(meta, mC, /* retainManifests= */ 2);
+      assertThat(stats.chunksRewritten()).isTrue();
+      assertThat(stats.manifestsPruned()).isEqualTo(1);
+    }
+
+    // Reopen fresh store and verify every surviving manifest's full dependency closure.
+    try (LocalDiskFingerprintValueStore reopened = new LocalDiskFingerprintValueStore(cacheDir)) {
+      LocalSkycacheMetadataStore meta = new LocalSkycacheMetadataStore(reopened.getV2Root());
+      List<LocalSkycacheMetadataStore.BaselineRecord> surviving = meta.listBaselines();
+      assertThat(surviving).hasSize(2);
+      assertThat(surviving.stream().map(LocalSkycacheMetadataStore.BaselineRecord::targetsCsv))
+          .containsExactly("//b", "//c");
+      assertThat(reopened.getRawBytesOrNull(key("chunk-A").toBytes())).isNull();
+      assertThat(reopened.get(key("chunk-B")).get()).isEqualTo("val-B".getBytes(UTF_8));
+      assertThat(reopened.get(key("chunk-C")).get()).isEqualTo("val-C".getBytes(UTF_8));
+    }
+  }
+
+  @Test
+  public void crossJvmRestartSharedGcWindowRetainsTwoNewestAcrossRestarts() throws Exception {
+    Path cacheDir = tempFolder.newFolder("v5_xjvm_gc_window").toPath();
+    String extHash = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    String c1 = "1111111111111111111111111111111111111111";
+    String c2 = "2222222222222222222222222222222222222222";
+    String c3 = "3333333333333333333333333333333333333333";
+    String s1 = LocalSkycacheWorkspaceState.computeSnapshotDigest(c1, "", extHash, null);
+    String s2 = LocalSkycacheWorkspaceState.computeSnapshotDigest(c2, "", extHash, null);
+    String s3 = LocalSkycacheWorkspaceState.computeSnapshotDigest(c3, "", extHash, null);
+
+    // JVM 1 publishes s1.
+    try (LocalDiskFingerprintValueStore jvm1 = new LocalDiskFingerprintValueStore(cacheDir)) {
+      LocalSkycacheMetadataStore meta1 = new LocalSkycacheMetadataStore(jvm1.getV2Root());
+      jvm1.beginUploadKeyTracking();
+      assertThat(jvm1.put(key("k1"), "v1".getBytes(UTF_8)).get()).isTrue();
+      publishManifestWithLiveKeys(
+          jvm1, meta1, s1, c1, extHash, "cfg-1", ImmutableList.of("//..."));
+    }
+    Thread.sleep(5);
+
+    // JVM 2 publishes s2.
+    String m2;
+    try (LocalDiskFingerprintValueStore jvm2 = new LocalDiskFingerprintValueStore(cacheDir)) {
+      LocalSkycacheMetadataStore meta2 = new LocalSkycacheMetadataStore(jvm2.getV2Root());
+      jvm2.beginUploadKeyTracking();
+      assertThat(jvm2.put(key("k2"), "v2".getBytes(UTF_8)).get()).isTrue();
+      m2 =
+          publishManifestWithLiveKeys(
+              jvm2, meta2, s2, c2, extHash, "cfg-1", ImmutableList.of("//..."));
+    }
+    Thread.sleep(5);
+
+    // JVM 3 opens fresh (zero in-memory history!), publishes s3, and runs GC (retain=2).
+    // Durable v5/live/<id>.keys MUST preserve BOTH s3 AND s2 across restarts while sweeping s1!
+    String m3;
+    try (LocalDiskFingerprintValueStore jvm3 = new LocalDiskFingerprintValueStore(cacheDir)) {
+      LocalSkycacheMetadataStore meta3 = new LocalSkycacheMetadataStore(jvm3.getV2Root());
+      jvm3.beginUploadKeyTracking();
+      assertThat(jvm3.put(key("k3"), "v3".getBytes(UTF_8)).get()).isTrue();
+      m3 =
+          publishManifestWithLiveKeys(
+              jvm3, meta3, s3, c3, extHash, "cfg-1", ImmutableList.of("//..."));
+      LocalDiskFingerprintValueStore.CompactionStats stats =
+          jvm3.compactWithLiveChunkGc(meta3, m3, /* retainManifests= */ 2);
+      assertThat(stats.chunksRewritten()).isTrue();
+      assertThat(stats.manifestsPruned()).isEqualTo(1);
+    }
+
+    try (LocalDiskFingerprintValueStore reopened = new LocalDiskFingerprintValueStore(cacheDir)) {
+      LocalSkycacheMetadataStore meta = new LocalSkycacheMetadataStore(reopened.getV2Root());
+      assertThat(
+              meta.listBaselines().stream()
+                  .map(LocalSkycacheMetadataStore.BaselineRecord::manifestFileId))
+          .containsExactly(m2, m3);
+      assertThat(reopened.getRawBytesOrNull(key("k1").toBytes())).isNull();
+      assertThat(reopened.get(key("k2")).get()).isEqualTo("v2".getBytes(UTF_8));
+      assertThat(reopened.get(key("k3")).get()).isEqualTo("v3".getBytes(UTF_8));
+    }
+  }
+
+  @Test
+  public void native16DedupRejectsCrc32CollisionOnLocalAndLayeredBase() throws Exception {
+    // Concrete equal-length CRC32 collision pair (both have CRC32 = 0x70732d36).
+    byte[] payloadA = hexBytes("d9ad43fa5c5f72fe");
+    byte[] payloadB = hexBytes("627dfb7a67042c78");
+    assertThat(LocalDiskFingerprintValueStore.computeCrc32(payloadA))
+        .isEqualTo(LocalDiskFingerprintValueStore.computeCrc32(payloadB));
+    byte[] key16 = hexBytes("0102030405060708090a0b0c0d0e0f10");
+
+    // 1. Committed local record must reject CRC32-colliding conflicting payload.
+    Path localDir = tempFolder.newFolder("v5_crc_local").toPath();
+    try (LocalDiskFingerprintValueStore store = new LocalDiskFingerprintValueStore(localDir)) {
+      assertThat(store.put(rawKey(key16), payloadA).get()).isTrue();
+      store.flushAllSegments();
+      ExecutionException ex =
+          assertThrows(
+              ExecutionException.class, () -> store.put(rawKey(key16), payloadB).get());
+      assertThat(ex).hasCauseThat().isInstanceOf(IOException.class);
+    }
+
+    // 2. Layered base record must ALSO reject CRC32-colliding conflicting payload.
+    Path workLocalDir = tempFolder.newFolder("v5_crc_work").toPath();
+    try (LocalDiskFingerprintValueStore layered =
+        LocalDiskFingerprintValueStore.openLayered(localDir, workLocalDir)) {
+      ExecutionException ex =
+          assertThrows(
+              ExecutionException.class, () -> layered.put(rawKey(key16), payloadB).get());
+      assertThat(ex).hasCauseThat().isInstanceOf(IOException.class);
+    }
+  }
+
+  @Test
+  public void native16DedupDetectsCorruptedCommittedPayloadAfterReopen() throws Exception {
+    Path cacheDir = tempFolder.newFolder("v5_corrupt_dedup").toPath();
+    byte[] key16 = hexBytes("a1a2a3a4a5a6a7a8b1b2b3b4b5b6b7b8");
+    byte[] payload = ("exact-committed-payload-" + "Z".repeat(256)).getBytes(UTF_8);
+
+    try (LocalDiskFingerprintValueStore store = new LocalDiskFingerprintValueStore(cacheDir)) {
+      assertThat(store.put(rawKey(key16), payload).get()).isTrue();
+      store.flushAllSegments();
+    }
+
+    // Flip a byte inside the committed payload block at offset 0 (leaving index & footer intact!).
+    Path chunksDir = cacheDir.resolve("v5").resolve("chunks");
+    Path segPath;
+    try (Stream<Path> s = Files.list(chunksDir)) {
+      segPath = s.filter(p -> p.getFileName().toString().endsWith(".pack")).findFirst().orElseThrow();
+    }
+    byte[] raw = Files.readAllBytes(segPath);
+    raw[0] ^= 0xFF;
+    Files.write(segPath, raw);
+
+    try (LocalDiskFingerprintValueStore reopened = new LocalDiskFingerprintValueStore(cacheDir)) {
+      ExecutionException ex =
+          assertThrows(
+              ExecutionException.class, () -> reopened.put(rawKey(key16), payload).get());
+      assertThat(ex).hasCauseThat().isInstanceOf(IOException.class);
+    }
+  }
+
+  @Test
+  public void sharedStoreLockWorksOnReadOnlyBaseAndSerializesWithExclusiveLock() throws Exception {
+    Path baseDir = tempFolder.newFolder("v5_shared_ro_base").toPath();
+    try (LocalDiskFingerprintValueStore writer = new LocalDiskFingerprintValueStore(baseDir)) {
+      assertThat(writer.put(key("k"), "v".getBytes(UTF_8)).get()).isTrue();
+      writer.flushAllSegments();
+    }
+
+    setReadOnlyRecursive(baseDir, true);
+    try (LocalDiskFingerprintValueStore roBase = LocalDiskFingerprintValueStore.openReadOnly(baseDir)) {
+      // Must acquire shared lock on chmod a-w base without writing anything, and serialize against
+      // a competing exclusive lock acquirer.
+      java.util.concurrent.CountDownLatch sharedHeld = new java.util.concurrent.CountDownLatch(1);
+      java.util.concurrent.CountDownLatch exclusiveAcquired =
+          new java.util.concurrent.CountDownLatch(1);
+      java.util.concurrent.atomic.AtomicReference<Throwable> threadErr =
+          new java.util.concurrent.atomic.AtomicReference<>();
+      try (LocalDiskFingerprintValueStore.StoreLock shared = roBase.acquireSharedStoreLock()) {
+        assertThat(roBase.get(key("k")).get()).isEqualTo("v".getBytes(UTF_8));
+        sharedHeld.countDown();
+        Thread contender =
+            new Thread(
+                () -> {
+                  try (LocalDiskFingerprintValueStore other =
+                          LocalDiskFingerprintValueStore.openReadOnly(baseDir);
+                      LocalDiskFingerprintValueStore.StoreLock s2 =
+                          other.acquireSharedStoreLock()) {
+                    exclusiveAcquired.countDown();
+                  } catch (Throwable t) {
+                    threadErr.compareAndSet(null, t);
+                  }
+                });
+        contender.start();
+        // Second thread in the same JVM waits on PROCESS_LOCKS while first holds lock.
+        assertThat(exclusiveAcquired.await(150, java.util.concurrent.TimeUnit.MILLISECONDS))
+            .isFalse();
+        shared.close();
+        assertThat(exclusiveAcquired.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        contender.join(5000);
+        assertThat(threadErr.get()).isNull();
+      }
+    } finally {
+      setReadOnlyRecursive(baseDir, false);
+    }
+
+    // Also verify competing exclusive lock on writable store blocks while read-only reader holds
+    // shared lock, AND populated mutable store missing gc.lock fails closed!
+    try (LocalDiskFingerprintValueStore roBase = LocalDiskFingerprintValueStore.openReadOnly(baseDir);
+        LocalDiskFingerprintValueStore rwWriter = new LocalDiskFingerprintValueStore(baseDir)) {
+      java.util.concurrent.CountDownLatch writerAcquired =
+          new java.util.concurrent.CountDownLatch(1);
+      java.util.concurrent.atomic.AtomicReference<Throwable> writerErr =
+          new java.util.concurrent.atomic.AtomicReference<>();
+      try (LocalDiskFingerprintValueStore.StoreLock shared = roBase.acquireSharedStoreLock()) {
+        Thread writerThread =
+            new Thread(
+                () -> {
+                  try (LocalDiskFingerprintValueStore.StoreLock excl =
+                      rwWriter.acquireExclusiveStoreLock()) {
+                    writerAcquired.countDown();
+                  } catch (Throwable t) {
+                    writerErr.compareAndSet(null, t);
+                  }
+                });
+        writerThread.start();
+        assertThat(writerAcquired.await(150, java.util.concurrent.TimeUnit.MILLISECONDS)).isFalse();
+        shared.close();
+        assertThat(writerAcquired.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        writerThread.join(5000);
+        assertThat(writerErr.get()).isNull();
+      }
+    }
+
+    // Deleting gc.lock from a populated MUTABLE store must cause read-only shared lock to fail
+    // closed — even for a stale-empty persistent reader opened BEFORE the store was populated!
+    Path staleBaseDir = tempFolder.newFolder("v5_stale_empty_ro").toPath();
+    try (LocalDiskFingerprintValueStore staleRo =
+        LocalDiskFingerprintValueStore.openReadOnly(staleBaseDir)) {
+      // Initially empty -> lockless NOOP succeeds.
+      try (LocalDiskFingerprintValueStore.StoreLock noop = staleRo.acquireSharedStoreLock()) {
+        assertThat(staleRo.getLoadedChunkSegmentNames()).isEmpty();
+      }
+      // Another process populates the store, then gc.lock disappears while store remains mutable.
+      try (LocalDiskFingerprintValueStore populator =
+          new LocalDiskFingerprintValueStore(staleBaseDir)) {
+        assertThat(populator.put(key("k-stale"), "v".getBytes(UTF_8)).get()).isTrue();
+        populator.flushAllSegments();
+      }
+      Files.delete(staleBaseDir.resolve("v5").resolve("gc.lock"));
+      // Cached loadedSegmentCount() is still 0, but fresh disk check MUST detect populated store
+      // and fail closed!
+      IOException ex = assertThrows(IOException.class, staleRo::acquireSharedStoreLock);
+      assertThat(ex.getMessage()).contains("missing gc.lock");
+
+      // Once store is affirmatively chmod a-w immutable, lockless read succeeds cleanly.
+      setReadOnlyRecursive(staleBaseDir, true);
+      try (LocalDiskFingerprintValueStore.StoreLock immLock = staleRo.acquireSharedStoreLock()) {
+        staleRo.refreshChunks();
+        assertThat(staleRo.get(key("k-stale")).get()).isEqualTo("v".getBytes(UTF_8));
+      } finally {
+        setReadOnlyRecursive(staleBaseDir, false);
+      }
+    }
+
+    // Injected attribute I/O failure on gc.lock must also fail closed.
+    Path gcLockPath = baseDir.resolve("v5").resolve("gc.lock");
+    LocalDiskFingerprintValueStore.setDirectoryAttributeReaderForTesting(
+        p -> {
+          if (p.equals(gcLockPath)) {
+            throw new IOException("Injected stat error on gc.lock");
+          }
+          return Files.readAttributes(
+              p,
+              java.nio.file.attribute.BasicFileAttributes.class,
+              java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        });
+    try (LocalDiskFingerprintValueStore roStatFail =
+        LocalDiskFingerprintValueStore.openReadOnly(baseDir)) {
+      IOException ex = assertThrows(IOException.class, roStatFail::acquireSharedStoreLock);
+      assertThat(ex.getMessage()).contains("Injected stat error on gc.lock");
+    } finally {
+      LocalDiskFingerprintValueStore.setDirectoryAttributeReaderForTesting(null);
+    }
+  }
+
+  @Test
+  public void sidecarPruningBoundsRepeatedIdenticalUploadsThroughPostPublishMaintenance()
+      throws Exception {
+    Path cacheDir = tempFolder.newFolder("v5_sidecar_bound").toPath();
+    String extHash = "1212121212121212121212121212121212121212121212121212121212121212";
+    String c1 = "1111111111111111111111111111111111111111";
+    String snap = LocalSkycacheWorkspaceState.computeSnapshotDigest(c1, "", extHash, null);
+
+    try (LocalDiskFingerprintValueStore store = new LocalDiskFingerprintValueStore(cacheDir)) {
+      LocalSkycacheMetadataStore meta = new LocalSkycacheMetadataStore(store.getV2Root());
+      // Place foreign files in v5/live/ AND v5/inv/ to verify pruning never deletes user files.
+      Path foreignKeyFile = store.getV2Root().resolve("live").resolve("backup.keys");
+      Files.writeString(foreignKeyFile, "foreign-user-file");
+      Path foreignInvDir = store.getV2Root().resolve("inv").resolve("backup");
+      Files.createDirectories(foreignInvDir);
+      Path foreignInvPack = foreignInvDir.resolve("seg-archive.pack");
+      Files.writeString(foreignInvPack, "foreign-pack");
+      Path foreignCustomPackInHexDir =
+          store.getV2Root().resolve("inv").resolve("99".repeat(32)).resolve("seg-custom.pack");
+      Files.createDirectories(foreignCustomPackInHexDir.getParent());
+      Files.writeString(foreignCustomPackInHexDir, "foreign-pack-2");
+
+      // 1. Exercise compactThreshold=1, retainBaselines=0 across 5 identical uploads.
+      for (int i = 0; i < 5; i++) {
+        Thread.sleep(5);
+        store.beginUploadKeyTracking();
+        store.put(key("k-const"), "v-const".getBytes(UTF_8)).get();
+        String mId =
+            publishManifestWithLiveKeys(
+                store, meta, snap, c1, extHash, "cfg-1", ImmutableList.of("//..."));
+        LocalSkycacheServicesSupplier.runPostPublishMaintenance(
+            store,
+            meta,
+            mId,
+            /* gcEnabled= */ true,
+            /* maxChunksMb= */ 1024,
+            /* compactThreshold= */ 1,
+            /* retainBaselines= */ 0,
+            /* reporter= */ null);
+      }
+      assertThat(meta.listBaselines()).hasSize(2);
+      assertThat(Files.exists(foreignKeyFile)).isTrue();
+      assertThat(Files.exists(foreignInvPack)).isTrue();
+      assertThat(Files.exists(foreignCustomPackInHexDir)).isTrue();
+      try (Stream<Path> liveFiles = Files.list(store.getV2Root().resolve("live"))) {
+        assertThat(
+                liveFiles
+                    .map(p -> p.getFileName().toString())
+                    .filter(n -> n.endsWith(".keys") && !n.equals("backup.keys"))
+                    .count())
+            .isEqualTo(2L);
+      }
+
+      // 2. Exercise compactThreshold=0 across 4 DISTINCT snapshots with deduplicated chunks:
+      //    manifests, v5/live/*.keys, AND v5/inv/<snap> MUST ALL be bounded to 2 while preserving
+      //    foreign files!
+      for (int i = 2; i <= 5; i++) {
+        Thread.sleep(5);
+        String ci = String.valueOf(i).repeat(40);
+        String si = LocalSkycacheWorkspaceState.computeSnapshotDigest(ci, "", extHash, null);
+        store.beginUploadKeyTracking();
+        store.put(key("k-const"), "v-const".getBytes(UTF_8)).get();
+        store.scopedInvalidationStore(si, false).put(key("inv-" + i), ("d" + i).getBytes(UTF_8)).get();
+        String mId =
+            publishManifestWithLiveKeys(
+                store, meta, si, ci, extHash, "cfg-1", ImmutableList.of("//..."));
+        LocalSkycacheServicesSupplier.runPostPublishMaintenance(
+            store,
+            meta,
+            mId,
+            /* gcEnabled= */ true,
+            /* maxChunksMb= */ 1024,
+            /* compactThreshold= */ 0,
+            /* retainBaselines= */ 2,
+            /* reporter= */ null);
+      }
+      assertThat(meta.listBaselines()).hasSize(2);
+      assertThat(Files.exists(foreignKeyFile)).isTrue();
+      assertThat(Files.exists(foreignInvPack)).isTrue();
+      assertThat(Files.exists(foreignCustomPackInHexDir)).isTrue();
+      try (Stream<Path> liveFiles = Files.list(store.getV2Root().resolve("live"))) {
+        assertThat(
+                liveFiles
+                    .map(p -> p.getFileName().toString())
+                    .filter(n -> n.endsWith(".keys") && !n.equals("backup.keys"))
+                    .count())
+            .isEqualTo(2L);
+      }
+      try (Stream<Path> invDirs = Files.list(store.getV2Root().resolve("inv"))) {
+        assertThat(
+                invDirs
+                    .filter(Files::isDirectory)
+                    .map(p -> p.getFileName().toString())
+                    .filter(n -> !n.equals("backup") && !n.equals("99".repeat(32)))
+                    .count())
+            .isEqualTo(2L);
+      }
+
+      // 3. Copy a valid pack to a foreign name `seg-custom.pack` inside a RETAINED snapshot dir,
+      //    add a second managed pack so retained-namespace compaction runs, and verify the foreign
+      //    valid pack survives compaction untouched!
+      String retainedSnap = meta.listBaselines().get(0).snapshotDigest();
+      Path retainedInvDir = store.getV2Root().resolve("inv").resolve(retainedSnap);
+      Path existingManagedPack;
+      try (Stream<Path> s = Files.list(retainedInvDir)) {
+        existingManagedPack =
+            s.filter(p -> p.getFileName().toString().endsWith(".pack")).findFirst().orElseThrow();
+      }
+      Path foreignRetainedPack = retainedInvDir.resolve("seg-custom.pack");
+      Files.copy(existingManagedPack, foreignRetainedPack);
+      // Write a second managed pack into retainedSnap so compact(null, 0) compacts retainedSnap.
+      store
+          .scopedInvalidationStore(retainedSnap, false)
+          .put(key("inv-second-pack"), "second".getBytes(UTF_8))
+          .get();
+      store.flushAllSegments();
+      LocalDiskFingerprintValueStore.CompactionStats compactStats = store.compact(null, 0);
+      assertThat(compactStats.invNamespacesCompacted()).isEqualTo(1);
+      assertThat(Files.exists(foreignRetainedPack)).isTrue();
+    }
+  }
+
+  @Test
+  public void unreadableDirectoryWarningFromGitLsFilesFailsClosed() throws Exception {
+    Path repo = tempFolder.newFolder("v5_unreadable_dir_git").toPath();
+    runGitChecked(repo, "init", "-q");
+    runGitChecked(repo, "config", "user.email", "test@example.com");
+    runGitChecked(repo, "config", "user.name", "Test");
+    Files.writeString(repo.resolve("BUILD"), "load(':vendor/defs.bzl', 'NAME')\n");
+    runGitChecked(repo, "add", ".");
+    runGitChecked(repo, "commit", "-q", "-m", "init");
+    String baseSha = runGitChecked(repo, "rev-parse", "HEAD").trim();
+
+    Path vendor = repo.resolve("vendor");
+    Files.createDirectories(vendor);
+    Files.writeString(vendor.resolve("defs.bzl"), "NAME = 'first'\n");
+    // Execute-only directory (chmod 0111): files inside are readable by path, yet `git ls-files`
+    // exits 0 while emitting a permission-denied warning on stderr!
+    Files.setPosixFilePermissions(vendor, PosixFilePermissions.fromString("--x--x--x"));
+    try {
+      IOException ex =
+          assertThrows(
+              IOException.class,
+              () -> LocalSkycacheWorkspaceState.computeDiffFromBaseline(repo, baseSha, null, null));
+      assertThat(ex.getMessage()).contains("diagnostics");
+    } finally {
+      Files.setPosixFilePermissions(vendor, PosixFilePermissions.fromString("rwxr-xr-x"));
+    }
+  }
+
+  @Test
+  public void untrackedNestedGitRepoFailsClosedDuringWorkspaceDiff() throws Exception {
+    Path repo = tempFolder.newFolder("v5_nested_git_repo").toPath();
+    runGitChecked(repo, "init", "-q");
+    runGitChecked(repo, "config", "user.email", "test@example.com");
+    runGitChecked(repo, "config", "user.name", "Test");
+    Files.writeString(repo.resolve("BUILD"), "load(':vendor/dep/defs.bzl', 'NAME')\n");
+    runGitChecked(repo, "add", ".");
+    runGitChecked(repo, "commit", "-q", "-m", "init");
+    String baseSha = runGitChecked(repo, "rev-parse", "HEAD").trim();
+
+    // Create an untracked nested Git repository inside vendor/dep/.
+    Path nested = repo.resolve("vendor/dep");
+    Files.createDirectories(nested);
+    runGitChecked(nested, "init", "-q");
+    Files.writeString(nested.resolve("defs.bzl"), "NAME = 'first'\n");
+
+    IOException ex =
+        assertThrows(
+            IOException.class,
+            () -> LocalSkycacheWorkspaceState.computeDiffFromBaseline(repo, baseSha, null, null));
+    assertThat(ex.getMessage()).contains("nested Git repository");
+  }
+
+  @Test
+  public void gitSubprocessDeadlineBoundsElapsedTimeEvenWithBlockedStdinAndDescendantPipe() {
+    // 1. Basic timeout without stdin.
+    LocalSkycacheWorkspaceState.GitResult res1 =
+        LocalSkycacheWorkspaceState.runCommandWithDeadline(
+            ImmutableList.of("/bin/sh", "-c", "echo partial; sleep 5"),
+            /* stdinData= */ null,
+            /* timeoutMillis= */ 150L);
+    assertThat(res1.exitCode()).isEqualTo(-1);
+    assertThat(res1.stdout()).isEmpty();
+
+    // 2. 4 MiB blocked stdin + child shell spawning descendant `sleep 4` inheriting stdin pipe.
+    //    Caller MUST return near the 150 ms deadline instead of blocking 4 seconds!
+    byte[] bigStdin = new byte[4 * 1024 * 1024];
+    java.util.Arrays.fill(bigStdin, (byte) 'a');
+    long startMs = System.currentTimeMillis();
+    LocalSkycacheWorkspaceState.GitResult res2 =
+        LocalSkycacheWorkspaceState.runCommandWithDeadline(
+            ImmutableList.of("/bin/sh", "-c", "sleep 4; echo done"),
+            bigStdin,
+            /* timeoutMillis= */ 150L);
+    long elapsedMs = System.currentTimeMillis() - startMs;
+    assertThat(res2.exitCode()).isEqualTo(-1);
+    assertThat(res2.stdout()).isEmpty();
+    assertThat(elapsedMs).isLessThan(1500L);
+  }
+
+  @Test
+  public void failedWorkspacePrefixLookupConservativelyMarksAncestorsChanged() throws Exception {
+    Path repo = tempFolder.newFolder("v5_nested_prefix_fail").toPath();
+    runGitChecked(repo, "init", "-q");
+    runGitChecked(repo, "config", "user.email", "test@example.com");
+    runGitChecked(repo, "config", "user.name", "Test");
+    // Repo root has committed `new/old`, while nested workspace `nested/` does NOT have `new/`.
+    Files.createDirectories(repo.resolve("new"));
+    Files.writeString(repo.resolve("new/old"), "root-level\n");
+    Files.createDirectories(repo.resolve("nested"));
+    Files.writeString(repo.resolve("nested/BUILD"), "# nested ws\n");
+    runGitChecked(repo, "add", ".");
+    runGitChecked(repo, "commit", "-q", "-m", "init");
+    String baseSha = runGitChecked(repo, "rev-parse", "HEAD").trim();
+
+    Path nestedWs = repo.resolve("nested");
+    Files.createDirectories(nestedWs.resolve("new"));
+    Files.writeString(nestedWs.resolve("new/a"), "newly-created-in-nested\n");
+
+    // Inject failure on `git rev-parse --show-prefix`: MUST NOT fall back to empty prefix (which
+    // would falsely match repo-root `HEAD:new`!), MUST conservatively mark `new` changed!
+    LocalSkycacheWorkspaceState.setGitCommandRunnerForTesting(
+        (ws, stdin, args) -> {
+          if (args.length >= 2 && args[0].equals("rev-parse") && args[1].equals("--show-prefix")) {
+            return new LocalSkycacheWorkspaceState.GitResult(
+                1, new byte[0], "injected prefix failure".getBytes(UTF_8));
+          }
+          return LocalSkycacheWorkspaceState.defaultRunGitWithStdin(ws, stdin, args);
+        });
+    try {
+      LocalSkycacheWorkspaceState.WorkspaceDiff diff =
+          LocalSkycacheWorkspaceState.computeDiffFromBaseline(nestedWs, baseSha, null, null);
+      assertThat(diff.structuralOrUntrackedInternalPaths()).containsExactly("new/a");
+      assertThat(diff.changedStructuralDirInternalPaths()).containsExactly("new");
+    } finally {
+      LocalSkycacheWorkspaceState.setGitCommandRunnerForTesting(null);
+    }
+  }
+
+  @Test
+  public void multiPackRolloverDuringGcAndCompaction() throws Exception {
+    Path cacheDir = tempFolder.newFolder("v5_multipack_rollover").toPath();
+    String extHash = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+    String c1 = "1111111111111111111111111111111111111111";
+    String snap = LocalSkycacheWorkspaceState.computeSnapshotDigest(c1, "", extHash, null);
+
+    LocalDiskFingerprintValueStore.setMaxIndexEntriesPerPackForTesting(10);
+    try (LocalDiskFingerprintValueStore store = new LocalDiskFingerprintValueStore(cacheDir)) {
+      LocalSkycacheMetadataStore meta = new LocalSkycacheMetadataStore(store.getV2Root());
+      // Dead keys + 35 live keys across 2 initial segments.
+      for (int i = 0; i < 15; i++) {
+        assertThat(store.put(key("dead-" + i), ("dead-val-" + i).getBytes(UTF_8)).get()).isTrue();
+      }
+      store.flushAllSegments();
+
+      store.beginUploadKeyTracking();
+      for (int i = 0; i < 35; i++) {
+        assertThat(store.put(key("live-" + i), ("live-val-" + i).getBytes(UTF_8)).get()).isTrue();
+      }
+      String mId =
+          publishManifestWithLiveKeys(
+              store, meta, snap, c1, extHash, "cfg-1", ImmutableList.of("//..."));
+
+      LocalDiskFingerprintValueStore.CompactionStats stats =
+          store.compactWithLiveChunkGc(meta, mId, /* retainManifests= */ 1);
+      assertThat(stats.chunksRewritten()).isTrue();
+      // 35 live entries with max 10 entries/pack -> 4 verified packs (10 + 10 + 10 + 5)!
+      assertThat(stats.chunkSegmentsAfter()).isEqualTo(4);
+    } finally {
+      LocalDiskFingerprintValueStore.setMaxIndexEntriesPerPackForTesting(0);
+    }
+
+    try (LocalDiskFingerprintValueStore reopened = new LocalDiskFingerprintValueStore(cacheDir)) {
+      assertThat(reopened.getLoadedChunkSegmentNames()).hasSize(4);
+      for (int i = 0; i < 15; i++) {
+        assertThat(reopened.getRawBytesOrNull(key("dead-" + i).toBytes())).isNull();
+      }
+      for (int i = 0; i < 35; i++) {
+        assertThat(reopened.get(key("live-" + i)).get())
+            .isEqualTo(("live-val-" + i).getBytes(UTF_8));
+      }
+    }
+  }
+
+  @Test
+  public void parallelLockFreeExactDedupAndShardedBlockCacheEvictionStress() throws Exception {
+    Path cacheDir = tempFolder.newFolder("v5_parallel_dedup").toPath();
+    // Write ~10 MiB of incompressible random 50 KiB values across 200 keys so multiple 64 KiB
+    // blocks populate and evict across the 16-shard 64 MiB BlockCache under 8-thread contention.
+    int numKeys = 200;
+    List<byte[]> keys16 = new ArrayList<>(numKeys);
+    List<byte[]> vals = new ArrayList<>(numKeys);
+    java.util.Random rng = new java.util.Random(42L);
+    for (int i = 0; i < numKeys; i++) {
+      byte[] k = new byte[16];
+      ByteBuffer.wrap(k).putLong(0x0102030405060708L).putLong(i);
+      keys16.add(k);
+      byte[] v = new byte[50 * 1024];
+      rng.nextBytes(v);
+      vals.add(v);
+    }
+
+    try (LocalDiskFingerprintValueStore store = new LocalDiskFingerprintValueStore(cacheDir)) {
+      for (int i = 0; i < numKeys; i++) {
+        assertThat(store.put(rawKey(keys16.get(i)), vals.get(i)).get()).isTrue();
+      }
+      store.flushAllSegments();
+
+      java.util.concurrent.atomic.AtomicReference<Throwable> failure =
+          new java.util.concurrent.atomic.AtomicReference<>();
+      List<Thread> workers = new ArrayList<>();
+      for (int t = 0; t < 8; t++) {
+        Thread worker =
+            new Thread(
+                () -> {
+                  try {
+                    for (int round = 0; round < 2; round++) {
+                      for (int i = 0; i < numKeys; i++) {
+                        assertThat(store.put(rawKey(keys16.get(i)), vals.get(i)).get()).isFalse();
+                        assertThat(store.get(rawKey(keys16.get(i))).get()).isEqualTo(vals.get(i));
+                      }
+                    }
+                  } catch (Throwable e) {
+                    failure.compareAndSet(null, e);
+                  }
+                });
+        worker.start();
+        workers.add(worker);
+      }
+      for (Thread w : workers) {
+        w.join();
+      }
+      assertThat(failure.get()).isNull();
+
+      // Verify exact lock-free dedup still rejects a conflicting value immediately.
+      byte[] tampered = vals.get(0).clone();
+      tampered[0] ^= 0x01;
+      assertThrows(
+          ExecutionException.class, () -> store.put(rawKey(keys16.get(0)), tampered).get());
+    }
+  }
+
+  @Test
+  public void untrackedFilesUnderBazelIgnoreIncludedAndBatchedTreeCheckNonAsciiSound()
+      throws Exception {
+    Path repo = tempFolder.newFolder("v5_bazelignore_batch_git").toPath();
+    runGitChecked(repo, "init", "-q");
+    runGitChecked(repo, "config", "user.email", "test@example.com");
+    runGitChecked(repo, "config", "user.name", "Test");
+    runGitChecked(repo, "config", "core.quotepath", "false");
+    Files.writeString(repo.resolve(".gitignore"), "generated/\n");
+    // Even though generated is in .bazelignore, a parent BUILD can explicitly load(":generated/defs.bzl").
+    Files.writeString(repo.resolve(".bazelignore"), "generated\n");
+    Files.createDirectories(repo.resolve("existing_dir"));
+    Files.writeString(repo.resolve("existing_dir/a.txt"), "a\n");
+    Files.createDirectories(repo.resolve("dir with space"));
+    Files.writeString(repo.resolve("dir with space/a.txt"), "s\n");
+    // Commit a directory whose UTF-8 name is the double-encoded spelling of "café" ("cafÃ©") so
+    // a newly created "café" directory MUST NOT falsely match the baseline tree!
+    Files.createDirectories(repo.resolve("cafÃ©"));
+    Files.writeString(repo.resolve("cafÃ©/base.txt"), "double-encoded\n");
+    runGitChecked(repo, "add", ".");
+    runGitChecked(repo, "commit", "-q", "-m", "init");
+    String baseSha = runGitChecked(repo, "rev-parse", "HEAD").trim();
+
+    Files.createDirectories(repo.resolve("generated"));
+    Files.writeString(repo.resolve("generated/defs.bzl"), "NAME = 'first'\n");
+    Files.createDirectories(repo.resolve("café"));
+    Files.writeString(repo.resolve("café/new.txt"), "real-utf8\n");
+    Files.createDirectories(repo.resolve("new_pkg/nested/deep"));
+    Files.writeString(repo.resolve("new_pkg/nested/deep/file.txt"), "hi\n");
+    Files.writeString(repo.resolve("existing_dir/new_file.txt"), "hi2\n");
+    Files.writeString(repo.resolve("dir with space/new_file.txt"), "hi3\n");
+
+    LocalSkycacheWorkspaceState.WorkspaceDiff diff =
+        LocalSkycacheWorkspaceState.computeDiffFromBaseline(repo, baseSha, null, null);
+
+    String cafeNewInternal =
+        new String("café/new.txt".getBytes(UTF_8), java.nio.charset.StandardCharsets.ISO_8859_1);
+    String cafeDirInternal =
+        new String("café".getBytes(UTF_8), java.nio.charset.StandardCharsets.ISO_8859_1);
+    // Untracked/gitignored .bzl beneath .bazelignore MUST stay included so explicit load() is sound!
+    assertThat(diff.structuralOrUntrackedInternalPaths())
+        .containsExactly(
+            "generated/defs.bzl",
+            cafeNewInternal,
+            "new_pkg/nested/deep/file.txt",
+            "existing_dir/new_file.txt",
+            "dir with space/new_file.txt");
+    // Batched cat-file must mark generated, café (NOT confusing it with cafÃ©!), and new_pkg/* as
+    // changedStructuralDirs while NOT marking existing_dir or "dir with space".
+    assertThat(diff.changedStructuralDirInternalPaths())
+        .containsExactly("generated", cafeDirInternal, "new_pkg", "new_pkg/nested", "new_pkg/nested/deep");
+  }
+
+  @Test
+  public void buildDefDiagnosticsEscapesUnicodeControlsDelimitersAndTruncatesCleanly() {
+    String longEmojiPrefix = "\uD83D\uDE80/".repeat(100);
+    String unicodeInternal =
+        new String(
+            "café\u0085\u2028\u2029\u202E/BUILD.bazel".getBytes(UTF_8),
+            java.nio.charset.StandardCharsets.ISO_8859_1);
+    String emojiInternal =
+        new String(
+            (longEmojiPrefix + "BUILD.bazel").getBytes(UTF_8),
+            java.nio.charset.StandardCharsets.ISO_8859_1);
+    LocalSkycacheWorkspaceState.WorkspaceDiff diff =
+        new LocalSkycacheWorkspaceState.WorkspaceDiff(
+            com.google.common.collect.ImmutableSet.of(
+                "dir\nwith,brackets[1]/BUILD", unicodeInternal, emojiInternal),
+            com.google.common.collect.ImmutableSet.of("rbe/rules.bzl"),
+            com.google.common.collect.ImmutableSet.of(),
+            "fp");
+    String summary = LocalSkycacheServicesSupplier.summarizeBuildDefChanges(diff);
+    assertThat(summary).doesNotContain("\n");
+    assertThat(summary).doesNotContain("\u0085");
+    assertThat(summary).doesNotContain("\u2028");
+    assertThat(summary).doesNotContain("\u2029");
+    assertThat(summary).doesNotContain("\u202E");
+    assertThat(summary).contains("café\\u0085\\u2028\\u2029\\u202e/BUILD.bazel");
+    assertThat(summary).contains("dir\\nwith\\,brackets\\[1\\]/BUILD");
+    assertThat(summary.length())
+        .isAtMost(LocalSkycacheServicesSupplier.MAX_BUILD_DEF_SUMMARY_CHARS);
+    // Verify zero unpaired UTF-16 surrogates even after truncating inside supplementary code points.
+    for (int i = 0; i < summary.length(); i++) {
+      char c = summary.charAt(i);
+      if (Character.isHighSurrogate(c)) {
+        assertThat(i + 1).isLessThan(summary.length());
+        assertThat(Character.isLowSurrogate(summary.charAt(i + 1))).isTrue();
+        i++;
+      } else {
+        assertThat(Character.isLowSurrogate(c)).isFalse();
+      }
+    }
+  }
+
+  private static String runGitChecked(Path dir, String... args) throws Exception {
+    List<String> cmd = new ArrayList<>();
+    cmd.add("git");
+    cmd.add("-C");
+    cmd.add(dir.toString());
+    cmd.addAll(java.util.Arrays.asList(args));
+    Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+    String out = new String(p.getInputStream().readAllBytes(), UTF_8);
+    int rc = p.waitFor();
+    assertThat(rc).isEqualTo(0);
+    return out;
+  }
+
   private static void writeRawZstdSegment(
       Path dest, KeyBytesProvider key, byte[] storedBytes, int declaredRawLen) throws IOException {
     LocalDiskFingerprintValueStore.Key128 k128 =
@@ -1597,6 +2510,58 @@ public final class LocalDiskFingerprintValueStoreTest {
     file.put(storedBytes);
     file.put(metaAndFooter);
     Files.write(dest, file.array());
+  }
+
+  private static String publishManifestWithLiveKeys(
+      LocalDiskFingerprintValueStore store,
+      LocalSkycacheMetadataStore meta,
+      String snap,
+      String commit,
+      String extHash,
+      String cfgHash,
+      ImmutableList<String> targets)
+      throws Exception {
+    java.util.concurrent.atomic.AtomicReference<String> publishedId =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    meta.setCurrentUploadContext(
+        new UploadContext(
+            snap,
+            commit,
+            "",
+            extHash,
+            true,
+            "",
+            "",
+            ImmutableList::of,
+            () -> {
+              store.flushAllSegments();
+              return true;
+            },
+            store::acquireExclusiveStoreLock,
+            manifestFileId -> {
+              store.writeLiveKeysFile(manifestFileId);
+              publishedId.set(manifestFileId);
+            },
+            null));
+    assertThat(
+            meta.addTopLevelTargets(
+                "inv-" + commit + "-" + cfgHash + "-" + String.join(",", targets),
+                LocalSkycacheWorkspaceState.evaluatingVersionFromSnapshotDigest(snap),
+                cfgHash,
+                false,
+                "bazel-10",
+                targets,
+                ImmutableList.of()))
+        .isTrue();
+    return publishedId.get();
+  }
+
+  private static byte[] hexBytes(String hex) {
+    byte[] out = new byte[hex.length() / 2];
+    for (int i = 0; i < out.length; i++) {
+      out[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+    }
+    return out;
   }
 
   private static void publishManifest(

@@ -252,4 +252,16 @@ public abstract class RemoteAnalysisCachingOptions extends OptionsBase {
           "Maximum number of newest baseline manifests retained per configuration during local"
               + " analysis cache compaction. Set to 0 to keep all manifests.")
   public abstract int getLocalSkycacheRetainBaselines();
+
+  @Option(
+      name = "experimental_local_skycache_max_chunks_mb",
+      defaultValue = "0",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
+      help =
+          "Soft size cap in MiB for v5/chunks/ on standalone uploads. When exceeded, post-upload"
+              + " compaction performs mark-and-sweep garbage collection retaining only chunks"
+              + " reachable from the live upload (plus the previous upload when available) after"
+              + " durably pruning older manifests under v5/gc.lock. Defaults to 0 (disabled).")
+  public abstract int getLocalSkycacheMaxChunksMb();
 }

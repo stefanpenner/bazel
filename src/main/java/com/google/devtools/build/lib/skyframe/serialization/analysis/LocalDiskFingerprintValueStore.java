@@ -46,6 +46,8 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFileAttributes;
+import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -123,13 +125,26 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   private static final byte[] EMPTY_BYTES = new byte[0];
   private static final int BLOCK_TARGET_BYTES = 64 * 1024; // 64 KiB raw payload block
   private static final int ZSTD_COMPRESSION_LEVEL = 3;
-  // Bounded decompressed block LRU cache: up to 128 blocks <= 256 KiB each (max ~32 MiB/store).
-  private static final int BLOCK_CACHE_MAX_ENTRIES = 128;
+  // Sharded byte-bounded decompressed block LRU cache: 16 shards × 4 MiB = 64 MiB max per store.
+  private static final int BLOCK_CACHE_SHARDS = 16;
+  private static final long BLOCK_CACHE_MAX_BYTES = 64L * 1024L * 1024L;
   private static final int BLOCK_CACHE_MAX_BLOCK_BYTES = 256 * 1024;
   private static final int MAX_BLOCK_RAW_BYTES = 256 * 1024 * 1024; // 256 MiB per value/block
   private static final int MAX_BLOCK_COUNT = 2_000_000;
   private static final int MAX_INDEX_ENTRIES = 4_000_000; // 128 MiB max index per segment
   private static final int MAX_ZERO_PROGRESS_ATTEMPTS = 8;
+  private static final int LIVE_KEYS_MAGIC = 0x534B4C31; // "SKL1"
+  private static final int LIVE_KEYS_HEADER_BYTES = 16;
+  private static final int LIVE_KEYS_ENTRY_BYTES = 17; // keyHi(8) + keyLo(8) + domain(1)
+  private static final int LIVE_KEYS_FOOTER_BYTES = 4; // crc32
+  private static final int MAX_LIVE_KEYS = 32_000_000;
+
+  private static volatile int maxIndexEntriesPerPackForCompaction = MAX_INDEX_ENTRIES;
+
+  static void setMaxIndexEntriesPerPackForTesting(int maxEntries) {
+    maxIndexEntriesPerPackForCompaction =
+        maxEntries > 0 ? Math.min(maxEntries, MAX_INDEX_ENTRIES) : MAX_INDEX_ENTRIES;
+  }
 
   private static final ValueLayout.OfLong JAVA_LONG_BE =
       ValueLayout.JAVA_LONG_UNALIGNED.withOrder(ByteOrder.BIG_ENDIAN);
@@ -153,15 +168,16 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       @Nullable Object v5FileKey,
       String storeId) {}
 
-  /** Summary returned by {@link #compact(LocalSkycacheMetadataStore, int)}. */
+  /** Summary returned by {@link #compact} and {@link #compactWithLiveChunkGc}. */
   record CompactionStats(
       int chunkSegmentsBefore,
       int chunkSegmentsAfter,
       int invNamespacesCompacted,
       int manifestsPruned,
-      int invDirsPruned) {
+      int invDirsPruned,
+      boolean chunksRewritten) {
     static CompactionStats noop(int chunkSegments) {
-      return new CompactionStats(chunkSegments, chunkSegments, 0, 0, 0);
+      return new CompactionStats(chunkSegments, chunkSegments, 0, 0, 0, false);
     }
   }
 
@@ -205,21 +221,36 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   }
 
   /**
-   * Exclusive cross-process + in-process lock over {@code v5/gc.lock} protecting publication
-   * ({@code [flush -> manifest]}) and compaction/pruning windows. Supports reentrant nesting on the
-   * same thread so publication can invoke compaction while holding the outer lock.
+   * Cross-process + in-process lock over {@code v5/gc.lock} protecting publication ({@code [flush ->
+   * manifest]}), compaction/pruning windows (exclusive), and download snapshot pinning (shared).
+   * Supports reentrant nesting on the same thread and composite multi-store locking in deterministic
+   * path order.
    */
   static final class StoreLock implements Closeable {
-    private final ReentrantLock jvmLock;
+    static final StoreLock NOOP = new StoreLock(null, null, null, null, null);
+
+    @Nullable private final ReentrantLock jvmLock;
     @Nullable private final FileChannel lockChannel;
     @Nullable private final FileLock osLock;
+    @Nullable private final StoreLock first;
+    @Nullable private final StoreLock second;
     private boolean released = false;
 
     private StoreLock(
-        ReentrantLock jvmLock, @Nullable FileChannel lockChannel, @Nullable FileLock osLock) {
+        @Nullable ReentrantLock jvmLock,
+        @Nullable FileChannel lockChannel,
+        @Nullable FileLock osLock,
+        @Nullable StoreLock first,
+        @Nullable StoreLock second) {
       this.jvmLock = jvmLock;
       this.lockChannel = lockChannel;
       this.osLock = osLock;
+      this.first = first;
+      this.second = second;
+    }
+
+    static StoreLock composite(StoreLock first, StoreLock second) {
+      return new StoreLock(null, null, null, first, second);
     }
 
     @Override
@@ -229,20 +260,34 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       }
       released = true;
       try {
-        if (osLock != null) {
-          try {
-            osLock.release();
-          } catch (IOException ignored) {
-          }
-        }
-        if (lockChannel != null) {
-          try {
-            lockChannel.close();
-          } catch (IOException ignored) {
-          }
+        if (second != null) {
+          second.close();
         }
       } finally {
-        jvmLock.unlock();
+        try {
+          if (first != null) {
+            first.close();
+          }
+        } finally {
+          try {
+            if (osLock != null) {
+              try {
+                osLock.release();
+              } catch (IOException ignored) {
+              }
+            }
+            if (lockChannel != null) {
+              try {
+                lockChannel.close();
+              } catch (IOException ignored) {
+              }
+            }
+          } finally {
+            if (jvmLock != null) {
+              jvmLock.unlock();
+            }
+          }
+        }
       }
     }
   }
@@ -250,9 +295,10 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   private final Path canonicalCacheDir;
   private final Path storeRoot;
   private final Path chunksDir;
+  private final Path liveDir;
   private final String storeId;
   @Nullable private final Path tmpDir;
-  @Nullable private final Path gcLockFile;
+  private final Path gcLockFile;
   private final boolean readOnly;
   @Nullable private final LocalDiskFingerprintValueStore baseStore;
   private final BlockCache blockCache;
@@ -261,6 +307,11 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   private final Object lifecycleLock = new Object();
   private final Map<String, SegmentNamespace> invNamespaces = new HashMap<>();
   private volatile boolean closed = false;
+
+  // Compact primitive key tracker recording all chunk keys touched (novel + deduplicated) during
+  // an active standalone upload. Persisted to v5/live/<manifestFileId>.keys before manifest link
+  // and immediately released to null so zero per-upload key memory persists across builds.
+  @Nullable private volatile CompactKey128Set currentUploadChunkKeys;
 
   private final AtomicLong valueBytesReceived = new AtomicLong();
   private final AtomicLong valueBytesSent = new AtomicLong();
@@ -321,13 +372,14 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     }
     this.readOnly = readOnly;
     this.baseStore = baseStore;
-    this.blockCache = new BlockCache(BLOCK_CACHE_MAX_ENTRIES);
+    this.blockCache = new BlockCache(BLOCK_CACHE_SHARDS, BLOCK_CACHE_MAX_BYTES);
     this.storeRoot = canonicalCacheDir.resolve(FORMAT_VERSION_DIR);
     this.chunksDir = storeRoot.resolve("chunks");
     this.invBaseDir = storeRoot.resolve("inv");
+    this.liveDir = storeRoot.resolve("live");
+    this.gcLockFile = storeRoot.resolve(GC_LOCK_FILENAME);
     if (readOnly) {
       this.tmpDir = null;
-      this.gcLockFile = null;
       this.storeId = readStoreIdOrEmpty(storeRoot);
       this.chunksNamespace =
           new SegmentNamespace(
@@ -344,13 +396,14 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
         validateDisjointTrees(baseReal, canonicalCacheDir);
       }
       this.tmpDir = storeRoot.resolve("tmp");
-      this.gcLockFile = storeRoot.resolve(GC_LOCK_FILENAME);
       ensureWritableContainedDirectory(canonicalCacheDir, canonicalCacheDir, baseReal);
       ensureWritableContainedDirectory(storeRoot, canonicalCacheDir, baseReal);
       ensureWritableContainedDirectory(chunksDir, canonicalCacheDir, baseReal);
       ensureWritableContainedDirectory(invBaseDir, canonicalCacheDir, baseReal);
+      ensureWritableContainedDirectory(liveDir, canonicalCacheDir, baseReal);
       ensureWritableContainedDirectory(tmpDir, canonicalCacheDir, baseReal);
       this.storeId = ensureStoreId(storeRoot, tmpDir);
+      ensureGcLockFileExists(gcLockFile, storeRoot);
       this.chunksNamespace =
           new SegmentNamespace(
               chunksDir,
@@ -372,7 +425,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   /** Acquires the cross-process + in-process exclusive lock on {@code v5/gc.lock}. */
   StoreLock acquireExclusiveStoreLock() throws IOException {
     ensureOpen();
-    if (readOnly || gcLockFile == null) {
+    if (readOnly) {
       throw new IOException("Cannot acquire store write lock on read-only cache");
     }
     validateWritableDirectories();
@@ -385,7 +438,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     jvmLock.lock();
     if (alreadyHeldByCurrentThread) {
       // Nested reentrant acquisition on the same thread: outer StoreLock owns the OS FileLock.
-      return new StoreLock(jvmLock, null, null);
+      return new StoreLock(jvmLock, null, null, null, null);
     }
     FileChannel ch = null;
     FileLock osLock = null;
@@ -397,7 +450,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
               StandardOpenOption.READ,
               StandardOpenOption.WRITE);
       osLock = ch.lock();
-      return new StoreLock(jvmLock, ch, osLock);
+      return new StoreLock(jvmLock, ch, osLock, null, null);
     } catch (IOException | RuntimeException e) {
       if (osLock != null) {
         try {
@@ -413,6 +466,161 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       }
       jvmLock.unlock();
       throw e;
+    }
+  }
+
+  /**
+   * Acquires shared cross-process read lock(s) on {@code v5/gc.lock} (for both {@code baseStore}
+   * and local store in deterministic path order) so download readers can verify a manifest and pin
+   * its chunk + invalidation mappings atomically against concurrent destructive GC. Never writes or
+   * creates files on a read-only store.
+   */
+  StoreLock acquireSharedStoreLock() throws IOException {
+    ensureOpen();
+    if (baseStore == null) {
+      return acquireSingleSharedStoreLock();
+    }
+    LocalDiskFingerprintValueStore first;
+    LocalDiskFingerprintValueStore second;
+    if (baseStore.storeRoot.toString().compareTo(this.storeRoot.toString()) <= 0) {
+      first = baseStore;
+      second = this;
+    } else {
+      first = this;
+      second = baseStore;
+    }
+    StoreLock lock1 = first.acquireSingleSharedStoreLock();
+    try {
+      StoreLock lock2 = second.acquireSingleSharedStoreLock();
+      return StoreLock.composite(lock1, lock2);
+    } catch (IOException | RuntimeException e) {
+      lock1.close();
+      throw e;
+    }
+  }
+
+  private static void ensureGcLockFileExists(Path gcLockFile, Path storeRoot) throws IOException {
+    if (Files.isSymbolicLink(gcLockFile)) {
+      throw new IOException("Local analysis cache gc.lock must not be a symlink: " + gcLockFile);
+    }
+    if (!Files.exists(gcLockFile, LinkOption.NOFOLLOW_LINKS)) {
+      try (FileChannel ignored =
+          FileChannel.open(
+              gcLockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+        // Ensure gc.lock exists from store creation so read-only readers always lock against GC.
+      }
+      syncDirectoryRequired(storeRoot);
+    }
+  }
+
+  private StoreLock acquireSingleSharedStoreLock() throws IOException {
+    if (readOnly) {
+      try {
+        BasicFileAttributes attrs = directoryAttributeReader.read(gcLockFile);
+        if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
+          throw new IOException(
+              "Local analysis cache gc.lock must be a regular non-symlink file: " + gcLockFile);
+        }
+      } catch (NoSuchFileException missing) {
+        if (isGenuinelyEmptyOrAffirmativelyImmutableOnDisk()) {
+          return StoreLock.NOOP;
+        }
+        throw new IOException(
+            "Populated mutable local analysis cache store is missing gc.lock: " + gcLockFile,
+            missing);
+      }
+    } else {
+      validateWritableDirectories();
+      if (Files.isSymbolicLink(gcLockFile)) {
+        throw new IOException("Local analysis cache gc.lock must not be a symlink: " + gcLockFile);
+      }
+    }
+    ReentrantLock jvmLock =
+        PROCESS_LOCKS.computeIfAbsent(storeRoot, unused -> new ReentrantLock());
+    boolean alreadyHeldByCurrentThread = jvmLock.isHeldByCurrentThread();
+    jvmLock.lock();
+    if (alreadyHeldByCurrentThread) {
+      return new StoreLock(jvmLock, null, null, null, null);
+    }
+    FileChannel ch = null;
+    FileLock osLock = null;
+    try {
+      ch =
+          readOnly
+              ? FileChannel.open(gcLockFile, StandardOpenOption.READ)
+              : FileChannel.open(
+                  gcLockFile,
+                  StandardOpenOption.CREATE,
+                  StandardOpenOption.READ,
+                  StandardOpenOption.WRITE);
+      osLock = ch.lock(0L, Long.MAX_VALUE, /* shared= */ true);
+      return new StoreLock(jvmLock, ch, osLock, null, null);
+    } catch (IOException | RuntimeException e) {
+      if (osLock != null) {
+        try {
+          osLock.release();
+        } catch (IOException ignored) {
+        }
+      }
+      if (ch != null) {
+        try {
+          ch.close();
+        } catch (IOException ignored) {
+        }
+      }
+      jvmLock.unlock();
+      throw e;
+    }
+  }
+
+  /**
+   * Fresh, throwing on-disk check used when {@code v5/gc.lock} is absent on a read-only store.
+   * Permits lockless access ONLY if (a) {@code v5/} does not exist or contains zero chunk packs and
+   * zero manifests on disk right now (never relying on cached segment counts), OR (b) {@code v5/}
+   * has affirmative POSIX immutability (zero owner/group/other write permission bits). Fails closed
+   * on any filesystem attribute or directory-iteration I/O error.
+   */
+  private boolean isGenuinelyEmptyOrAffirmativelyImmutableOnDisk() throws IOException {
+    BasicFileAttributes rootAttrs;
+    try {
+      rootAttrs = directoryAttributeReader.read(storeRoot);
+    } catch (NoSuchFileException missingRoot) {
+      return true;
+    }
+    if (rootAttrs.isSymbolicLink() || !rootAttrs.isDirectory()) {
+      throw new IOException("Local analysis cache v5 root is not a directory: " + storeRoot);
+    }
+    boolean hasChunks = directoryHasMatchingFilesStrict(chunksDir, "seg-*.pack");
+    boolean hasManifests =
+        directoryHasMatchingFilesStrict(storeRoot.resolve("metadata"), "*.manifest");
+    if (!hasChunks && !hasManifests) {
+      return true;
+    }
+    if (IS_WINDOWS) {
+      return false;
+    }
+    PosixFileAttributes posix =
+        Files.readAttributes(storeRoot, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+    Set<PosixFilePermission> perms = posix.permissions();
+    return !perms.contains(PosixFilePermission.OWNER_WRITE)
+        && !perms.contains(PosixFilePermission.GROUP_WRITE)
+        && !perms.contains(PosixFilePermission.OTHERS_WRITE);
+  }
+
+  private static boolean directoryHasMatchingFilesStrict(Path dir, String glob) throws IOException {
+    BasicFileAttributes attrs;
+    try {
+      attrs = directoryAttributeReader.read(dir);
+    } catch (NoSuchFileException missing) {
+      return false;
+    }
+    if (attrs.isSymbolicLink() || !attrs.isDirectory()) {
+      throw new IOException("Local analysis cache path is not a directory: " + dir);
+    }
+    try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir, glob)) {
+      return stream.iterator().hasNext();
+    } catch (DirectoryIteratorException e) {
+      throw e.getCause();
     }
   }
 
@@ -677,6 +885,207 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     return baseStore != null ? baseStore.getLoadedChunkSegmentNames() : ImmutableList.of();
   }
 
+  long getLoadedChunkTotalBytes() {
+    return chunksNamespace.loadedTotalBytes();
+  }
+
+  /**
+   * Resets and begins recording all chunk keys touched (novel or deduplicated) by the active
+   * standalone upload using a compact primitive hash set.
+   */
+  void beginUploadKeyTracking() {
+    if (readOnly || baseStore != null) {
+      return;
+    }
+    currentUploadChunkKeys = new CompactKey128Set();
+  }
+
+  /** Releases any in-memory upload key tracker (zero heap retained across builds). */
+  void clearUploadKeyTracking() {
+    currentUploadChunkKeys = null;
+  }
+
+  boolean hasUploadKeyTrackerForTesting() {
+    return currentUploadChunkKeys != null;
+  }
+
+  /**
+   * Durably persists the exact sorted chunk key closure of {@code manifestFileId} into {@code
+   * v5/live/<manifestFileId>.keys} (fsync + atomic rename + {@code liveDir} fsync) and releases the
+   * in-memory key tracker. Must be called under {@code v5/gc.lock} before linking the manifest.
+   */
+  void writeLiveKeysFile(String manifestFileId) throws IOException {
+    ensureOpen();
+    if (readOnly || tmpDir == null || baseStore != null) {
+      return;
+    }
+    validateLiveKeyId(manifestFileId);
+    validateWritableDirectories();
+    CompactKey128Set tracked = currentUploadChunkKeys;
+    currentUploadChunkKeys = null;
+    Path target = liveDir.resolve(manifestFileId + ".keys");
+    if (tracked == null) {
+      PackedKey128Set.EMPTY.writeAtomically(
+          target,
+          tmpDir,
+          liveDir,
+          canonicalCacheDir,
+          baseStore != null ? baseStore.canonicalCacheDir : null);
+    } else {
+      tracked.writeSortedLiveKeysAtomically(
+          target,
+          tmpDir,
+          liveDir,
+          canonicalCacheDir,
+          baseStore != null ? baseStore.canonicalCacheDir : null);
+    }
+  }
+
+  /**
+   * Bounds retained manifests, unreferenced {@code v5/inv/<snap>} directories, and {@code
+   * v5/live/*.keys} sidecars under {@code v5/gc.lock} even when an upload is fully deduplicated or
+   * stays below compaction/GC thresholds.
+   */
+  void pruneExcessManifestsAndLiveKeys(LocalSkycacheMetadataStore metaStore, int retainPerConfig)
+      throws IOException {
+    ensureOpen();
+    if (readOnly || baseStore != null || retainPerConfig <= 0) {
+      return;
+    }
+    try (StoreLock ignored = acquireExclusiveStoreLock()) {
+      validateWritableDirectories();
+      metaStore.validateWritableDirectories();
+      evictDeletedInvalidationNamespaces();
+      LocalSkycacheMetadataStore.PruneResult pruneRes =
+          metaStore.pruneExcessManifests(retainPerConfig);
+      pruneInvNamespacesLocked(pruneRes.retainedSnapshotDigests(), /* compactRetained= */ false);
+      pruneUnreferencedLiveKeyFilesLocked(pruneRes.retainedManifestIds());
+    }
+  }
+
+  private int[] pruneInvNamespacesLocked(
+      @Nullable Set<String> retainedSnapshots, boolean compactRetained) throws IOException {
+    int invCompacted = 0;
+    int invPruned = 0;
+    if (!Files.isDirectory(invBaseDir)) {
+      return new int[] {0, 0};
+    }
+    List<Path> invDirs = new ArrayList<>();
+    try (DirectoryStream<Path> stream = Files.newDirectoryStream(invBaseDir)) {
+      for (Path p : stream) {
+        if (Files.isDirectory(p) && !Files.isSymbolicLink(p)) {
+          invDirs.add(p);
+        }
+      }
+    } catch (DirectoryIteratorException e) {
+      throw e.getCause();
+    }
+    for (Path scopeDir : invDirs) {
+      String snap = scopeDir.getFileName().toString();
+      // Never touch foreign directories under v5/inv/; managed snapshot scopes are 64-char hex.
+      if (!isValidHex64(snap)) {
+        continue;
+      }
+      if (retainedSnapshots != null && !retainedSnapshots.contains(snap)) {
+        SegmentNamespace openNs;
+        synchronized (lifecycleLock) {
+          openNs = invNamespaces.get(snap);
+          if (openNs != null && openNs.hasActiveStaging()) {
+            continue;
+          }
+          invNamespaces.remove(snap);
+        }
+        if (openNs != null) {
+          openNs.close();
+        }
+        if (deleteManagedPackFilesOnly(scopeDir)) {
+          invPruned++;
+        }
+        continue;
+      }
+      if (compactRetained) {
+        SegmentNamespace ns = getOrOpenInvNamespace(snap);
+        ns.refresh();
+        if (ns.loadedSegmentCount() >= 2 && !ns.hasActiveStaging()) {
+          if (ns.compactNamespace(/* liveKeyFilter= */ null)) {
+            invCompacted++;
+          }
+        }
+      }
+    }
+    return new int[] {invCompacted, invPruned};
+  }
+
+  @Nullable
+  private PackedKey128Set tryReadVerifiedLiveKeysFile(String manifestFileId) {
+    if (!isValidHex64(manifestFileId)) {
+      return null;
+    }
+    Path p = liveDir.resolve(manifestFileId + ".keys");
+    try {
+      BasicFileAttributes attrs =
+          Files.readAttributes(p, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+      if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
+        return null;
+      }
+      return PackedKey128Set.readVerifiedFile(p);
+    } catch (IOException ignored) {
+      return null;
+    }
+  }
+
+  private static void validateLiveKeyId(String manifestFileId) throws IOException {
+    if (!isValidHex64(manifestFileId)) {
+      throw new IOException("Invalid manifestFileId for SKY5 live keys: " + manifestFileId);
+    }
+  }
+
+  private static boolean isValidHex64(String s) {
+    if (s == null || s.length() != 64) {
+      return false;
+    }
+    for (int i = 0; i < s.length(); i++) {
+      char c = s.charAt(i);
+      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private void pruneUnreferencedLiveKeyFilesLocked(Set<String> retainedManifestIds)
+      throws IOException {
+    if (!Files.isDirectory(liveDir, LinkOption.NOFOLLOW_LINKS)) {
+      return;
+    }
+    validateWritablePathNoCreate(
+        liveDir, canonicalCacheDir, baseStore != null ? baseStore.canonicalCacheDir : null);
+    boolean deletedAny = false;
+    try (DirectoryStream<Path> stream = Files.newDirectoryStream(liveDir, "*.keys")) {
+      for (Path p : stream) {
+        if (Files.isSymbolicLink(p) || !Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) {
+          continue;
+        }
+        String name = p.getFileName().toString();
+        String id = name.substring(0, name.length() - ".keys".length());
+        // Never touch foreign *.keys files; only delete managed 64-hex manifest sidecar files.
+        if (!isValidHex64(id)) {
+          continue;
+        }
+        if (!retainedManifestIds.contains(id)) {
+          if (Files.deleteIfExists(p)) {
+            deletedAny = true;
+          }
+        }
+      }
+    } catch (DirectoryIteratorException e) {
+      throw e.getCause();
+    }
+    if (deletedAny) {
+      syncDirectoryBestEffort(liveDir);
+    }
+  }
+
   void validateWritableDirectories() throws IOException {
     if (readOnly) {
       return;
@@ -686,6 +1095,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     ensureWritableContainedDirectory(storeRoot, canonicalCacheDir, baseReal);
     ensureWritableContainedDirectory(chunksDir, canonicalCacheDir, baseReal);
     ensureWritableContainedDirectory(invBaseDir, canonicalCacheDir, baseReal);
+    ensureWritableContainedDirectory(liveDir, canonicalCacheDir, baseReal);
     if (tmpDir != null) {
       ensureWritableContainedDirectory(tmpDir, canonicalCacheDir, baseReal);
     }
@@ -737,6 +1147,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     if (readOnly) {
       return;
     }
+    currentUploadChunkKeys = null;
     chunksNamespace.abortStaging();
     List<SegmentNamespace> snapshot;
     synchronized (lifecycleLock) {
@@ -775,7 +1186,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   }
 
   /**
-   * Cross-process locked, crash-safe, O(K)-memory streaming single-pack compactor.
+   * Cross-process locked, crash-safe, O(K)-memory streaming compactor with multi-pack rollover.
    *
    * <p>Holds {@code v5/gc.lock} for the entire compaction and pruning window so concurrent writers
    * publishing segments + manifests cannot race with pruning. Aborts manifest/invalidation pruning
@@ -798,66 +1209,162 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
 
       chunksNamespace.refresh();
       int chunkSegsBefore = chunksNamespace.loadedSegmentCount();
-      int chunkSegsAfter = chunkSegsBefore;
+      boolean chunksRewritten = false;
       if (chunkSegsBefore >= 2) {
-        chunksNamespace.compactToSingleSegment();
-        chunkSegsAfter = chunksNamespace.loadedSegmentCount();
+        chunksRewritten = chunksNamespace.compactNamespace(/* liveKeyFilter= */ null);
       }
+      int chunkSegsAfter = chunksNamespace.loadedSegmentCount();
 
       int manifestsPruned = 0;
       Set<String> retainedSnapshots = null;
+      Set<String> retainedManifestIds = null;
       if (metaStore != null && retainBaselinesPerConfig > 0) {
         LocalSkycacheMetadataStore.PruneResult pruneRes =
             metaStore.pruneExcessManifests(retainBaselinesPerConfig);
         manifestsPruned = pruneRes.prunedCount();
         retainedSnapshots = pruneRes.retainedSnapshotDigests();
+        retainedManifestIds = pruneRes.retainedManifestIds();
       }
 
-      int invCompacted = 0;
-      int invPruned = 0;
-      if (Files.isDirectory(invBaseDir)) {
-        List<Path> invDirs = new ArrayList<>();
-        try (DirectoryStream<Path> stream = Files.newDirectoryStream(invBaseDir)) {
-          for (Path p : stream) {
-            if (Files.isDirectory(p) && !Files.isSymbolicLink(p)) {
-              invDirs.add(p);
-            }
-          }
-        } catch (DirectoryIteratorException e) {
-          throw e.getCause();
-        }
-        for (Path scopeDir : invDirs) {
-          String snap = scopeDir.getFileName().toString();
-          if (retainedSnapshots != null && !retainedSnapshots.contains(snap)) {
-            SegmentNamespace openNs;
-            synchronized (lifecycleLock) {
-              openNs = invNamespaces.get(snap);
-              if (openNs != null && openNs.hasActiveStaging()) {
-                // Never prune a namespace actively staged in-process.
-                continue;
-              }
-              invNamespaces.remove(snap);
-            }
-            if (openNs != null) {
-              openNs.close();
-            }
-            if (deleteManagedPackFilesOnly(scopeDir)) {
-              invPruned++;
-            }
-            continue;
-          }
-          SegmentNamespace ns = getOrOpenInvNamespace(snap);
-          ns.refresh();
-          if (ns.loadedSegmentCount() >= 2 && !ns.hasActiveStaging()) {
-            if (ns.compactToSingleSegment()) {
-              invCompacted++;
-            }
-          }
-        }
+      int[] invCounts = pruneInvNamespacesLocked(retainedSnapshots, /* compactRetained= */ true);
+      int invCompacted = invCounts[0];
+      int invPruned = invCounts[1];
+      if (retainedManifestIds != null) {
+        pruneUnreferencedLiveKeyFilesLocked(retainedManifestIds);
       }
 
       return new CompactionStats(
-          chunkSegsBefore, chunkSegsAfter, invCompacted, manifestsPruned, invPruned);
+          chunkSegsBefore,
+          chunkSegsAfter,
+          invCompacted,
+          manifestsPruned,
+          invPruned,
+          chunksRewritten);
+    }
+  }
+
+  /**
+   * Reachability-filtered mark-and-sweep compaction under {@code v5/gc.lock} driven entirely by
+   * durable on-disk per-manifest live-key sidecars ({@code v5/live/<manifestFileId>.keys}).
+   *
+   * <p>Enforces strict durability and cross-process reachability guarantees:
+   *
+   * <ol>
+   *   <li>Strictly lists all verified manifests on disk under {@code gc.lock} and selects up to
+   *       {@code retainManifests} newest manifests (always including {@code currentManifestFileId})
+   *       that each possess a CRC-verified {@code v5/live/<id>.keys} reachability file. Fails
+   *       closed (no destructive sweep) if {@code currentManifestFileId} lacks a verified live-key
+   *       file or any manifest attribute/read I/O error occurs.
+   *   <li>Durably prunes ALL manifests outside the selected manifest IDs via {@link
+   *       LocalSkycacheMetadataStore#pruneManifestsExceptIds} + unconditional {@code
+   *       syncDirectoryRequired(metaDir)} BEFORE any chunk or invalidation deletion.
+   *   <li>Prunes unreferenced {@code v5/inv/<snap>} directories and {@code v5/live/*.keys} files.
+   *   <li>Streams a multi-pack-safe rewrite of {@code v5/chunks/} retaining the exact union of
+   *       chunk keys from all surviving manifests' {@code .keys} files (without decompressing dead
+   *       entries), verifies every replacement pack, syncs {@code chunksDir}, installs the new
+   *       mappings, and unlinks superseded packs.
+   * </ol>
+   */
+  CompactionStats compactWithLiveChunkGc(
+      LocalSkycacheMetadataStore metaStore, String currentManifestFileId, int retainManifests)
+      throws IOException {
+    ensureOpen();
+    if (readOnly) {
+      throw new IOException("Cannot compact a read-only local analysis cache store");
+    }
+    if (baseStore != null) {
+      throw new IOException("Cannot run mark-and-sweep chunk GC on a layered store");
+    }
+    validateLiveKeyId(currentManifestFileId);
+    int maxRetain = Math.max(1, retainManifests);
+    try (StoreLock ignored = acquireExclusiveStoreLock()) {
+      validateWritableDirectories();
+      metaStore.validateWritableDirectories();
+      cleanupAbandonedCompactionTempsLocked();
+      evictDeletedInvalidationNamespaces();
+
+      chunksNamespace.refresh();
+      int chunkSegsBefore = chunksNamespace.loadedSegmentCount();
+
+      // 1. Read verified on-disk manifests + verified v5/live/<id>.keys reachability sidecars.
+      List<LocalSkycacheMetadataStore.BaselineRecord> allManifests =
+          metaStore.listBaselinesStrict();
+      allManifests.sort(
+          Comparator.comparingLong(LocalSkycacheMetadataStore.BaselineRecord::createdAtMillis)
+              .reversed()
+              .thenComparing(
+                  Comparator.comparing(LocalSkycacheMetadataStore.BaselineRecord::manifestFileId)
+                      .reversed()));
+
+      PackedKey128Set currentKeys = tryReadVerifiedLiveKeysFile(currentManifestFileId);
+      if (currentKeys == null) {
+        return CompactionStats.noop(chunkSegsBefore);
+      }
+
+      Set<String> keepManifestIds = new HashSet<>();
+      List<PackedKey128Set> retainedKeySets = new ArrayList<>();
+      boolean foundCurrent = false;
+      for (LocalSkycacheMetadataStore.BaselineRecord rec : allManifests) {
+        if (rec.manifestFileId().equals(currentManifestFileId)) {
+          keepManifestIds.add(currentManifestFileId);
+          retainedKeySets.add(currentKeys);
+          foundCurrent = true;
+          break;
+        }
+      }
+      if (!foundCurrent) {
+        return CompactionStats.noop(chunkSegsBefore);
+      }
+      for (LocalSkycacheMetadataStore.BaselineRecord rec : allManifests) {
+        if (keepManifestIds.size() >= maxRetain) {
+          break;
+        }
+        String id = rec.manifestFileId();
+        if (keepManifestIds.contains(id)) {
+          continue;
+        }
+        PackedKey128Set keys = tryReadVerifiedLiveKeysFile(id);
+        if (keys != null) {
+          keepManifestIds.add(id);
+          retainedKeySets.add(keys);
+        }
+      }
+
+      // 2. Durably prune ALL manifests outside keepManifestIds FIRST and sync metaDir before
+      //    deleting any invalidation dir, live-key file, or chunk entry.
+      LocalSkycacheMetadataStore.PruneResult pruneRes =
+          metaStore.pruneManifestsExceptIds(keepManifestIds);
+      int manifestsPruned = pruneRes.prunedCount();
+      Set<String> retainedSnapshots = pruneRes.retainedSnapshotDigests();
+      Set<String> retainedManifestIds = pruneRes.retainedManifestIds();
+      if (!keepManifestIds.containsAll(retainedManifestIds)) {
+        throw new IOException("Unexpected retained manifest outside live GC reachability closure");
+      }
+
+      // 3. Prune unreferenced inv/ directories and compact retained ones.
+      int[] invCounts = pruneInvNamespacesLocked(retainedSnapshots, /* compactRetained= */ true);
+      int invCompacted = invCounts[0];
+      int invPruned = invCounts[1];
+
+      // 4. Prune unreferenced v5/live/*.keys files.
+      pruneUnreferencedLiveKeyFilesLocked(retainedManifestIds);
+
+      // 5. Merge live chunk key sets of all surviving manifests and rewrite chunks/ (runs even on
+      //    1 oversized packfile, with automatic multi-pack rollover if live count > pack limit).
+      PackedKey128Set liveUnion = PackedKey128Set.merge(retainedKeySets);
+      boolean chunksRewritten = false;
+      if (chunkSegsBefore >= 1) {
+        chunksRewritten = chunksNamespace.compactNamespace(liveUnion);
+      }
+      int chunkSegsAfter = chunksNamespace.loadedSegmentCount();
+
+      return new CompactionStats(
+          chunkSegsBefore,
+          chunkSegsAfter,
+          invCompacted,
+          manifestsPruned,
+          invPruned,
+          chunksRewritten);
     }
   }
 
@@ -883,8 +1390,9 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   }
 
   /**
-   * Deletes only managed {@code seg-*.pack} files inside {@code dir} and removes {@code dir} iff it
-   * becomes empty. Never touches foreign files or symlinks.
+   * Deletes only managed {@code seg-<UUID>.pack} files inside {@code dir} and removes {@code dir}
+   * iff it becomes empty. Never touches foreign files (even foreign {@code seg-*.pack} names) or
+   * symlinks.
    */
   private boolean deleteManagedPackFilesOnly(Path dir) throws IOException {
     validateWritablePathNoCreate(
@@ -895,8 +1403,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
         String name = p.getFileName().toString();
         if (!Files.isSymbolicLink(p)
             && Files.isRegularFile(p)
-            && name.startsWith("seg-")
-            && name.endsWith(".pack")) {
+            && isManagedSegmentFilename(name)) {
           Files.deleteIfExists(p);
         } else {
           foreignFilePresent = true;
@@ -918,6 +1425,21 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     return false;
   }
 
+  private static boolean isManagedSegmentFilename(String name) {
+    if (!name.startsWith("seg-") || !name.endsWith(".pack")) {
+      return false;
+    }
+    String uuidPart = name.substring("seg-".length(), name.length() - ".pack".length());
+    if (uuidPart.length() != 36) {
+      return false;
+    }
+    try {
+      return UUID.fromString(uuidPart).toString().equals(uuidPart);
+    } catch (IllegalArgumentException ignored) {
+      return false;
+    }
+  }
+
   @Override
   public void close() {
     List<SegmentNamespace> toClose;
@@ -934,6 +1456,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       ns.close();
     }
     blockCache.clear();
+    currentUploadChunkKeys = null;
     if (baseStore != null) {
       baseStore.close();
     }
@@ -1111,6 +1634,12 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     Key128 key = Key128.of(keyBytes);
     try {
       boolean wasNovel = ns.put(key, serializedBytes, baseNs, allowDedupFromBase);
+      if (ns == chunksNamespace && baseStore == null) {
+        CompactKey128Set tracker = currentUploadChunkKeys;
+        if (tracker != null) {
+          tracker.add(key.hi, key.lo, key.native16);
+        }
+      }
       if (wasNovel) {
         keyBytesSent.addAndGet(keyBytes.length);
         valueBytesSent.addAndGet(serializedBytes.length);
@@ -1256,35 +1785,623 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     }
   }
 
-  /** Thread-safe bounded LRU cache of decompressed payload blocks (max 128 × 256 KiB = 32 MiB). */
-  private static final class BlockCache {
-    private record CacheKey(long segmentId, int blockIdx) {}
+  /**
+   * 16-shard primitive open-addressed hash set of {@link Key128} values storing raw {@code long[]}
+   * / {@code byte[]} arrays (~24 bytes/key at 70% load factor, zero per-key heap objects). Used
+   * only during an active standalone upload and discarded immediately after persisting {@code
+   * v5/live/<manifestFileId>.keys}.
+   */
+  private static final class CompactKey128Set {
+    private static final int SHARDS = 16;
 
-    private final LinkedHashMap<CacheKey, byte[]> lru;
+    private static final class Shard {
+      private long[] hi = new long[64];
+      private long[] lo = new long[64];
+      // 0 = empty, 1 = native16, 2 = hashed
+      private byte[] state = new byte[64];
+      private int size = 0;
 
-    BlockCache(int maxEntries) {
-      this.lru =
-          new LinkedHashMap<>(maxEntries + 1, 0.75f, /* accessOrder= */ true) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<CacheKey, byte[]> eldest) {
-              return size() > maxEntries;
+      synchronized void add(long kHi, long kLo, boolean native16) {
+        if (state.length == 0) {
+          hi = new long[64];
+          lo = new long[64];
+          state = new byte[64];
+        }
+        byte tag = native16 ? (byte) 1 : (byte) 2;
+        if ((size + 1) * 10 >= state.length * 7) {
+          rehash();
+        }
+        int mask = state.length - 1;
+        int idx = mixSlot(kHi, kLo, tag) & mask;
+        while (true) {
+          byte s = state[idx];
+          if (s == 0) {
+            hi[idx] = kHi;
+            lo[idx] = kLo;
+            state[idx] = tag;
+            size++;
+            return;
+          }
+          if (s == tag && hi[idx] == kHi && lo[idx] == kLo) {
+            return;
+          }
+          idx = (idx + 1) & mask;
+        }
+      }
+
+      private void rehash() {
+        int newCap = state.length << 1;
+        long[] nHi = new long[newCap];
+        long[] nLo = new long[newCap];
+        byte[] nState = new byte[newCap];
+        int mask = newCap - 1;
+        for (int i = 0; i < state.length; i++) {
+          byte s = state[i];
+          if (s == 0) {
+            continue;
+          }
+          int idx = mixSlot(hi[i], lo[i], s) & mask;
+          while (nState[idx] != 0) {
+            idx = (idx + 1) & mask;
+          }
+          nHi[idx] = hi[i];
+          nLo[idx] = lo[i];
+          nState[idx] = s;
+        }
+        hi = nHi;
+        lo = nLo;
+        state = nState;
+      }
+
+      synchronized int extractAndClearInto(long[] dstHi, long[] dstLo, byte[] dstDom, int off) {
+        int pos = off;
+        if (state != null) {
+          for (int i = 0; i < state.length; i++) {
+            byte s = state[i];
+            if (s != 0) {
+              dstHi[pos] = hi[i];
+              dstLo[pos] = lo[i];
+              dstDom[pos] = (byte) (s - 1);
+              pos++;
             }
-          };
-    }
+          }
+          // Release shard hash-table storage immediately while building the sorted stream so peak
+          // memory does not retain both hash table and sort buffers simultaneously.
+          hi = EMPTY_LONG_ARRAY;
+          lo = EMPTY_LONG_ARRAY;
+          state = EMPTY_BYTES;
+          size = 0;
+        }
+        return pos;
+      }
 
-    @Nullable
-    synchronized byte[] get(long segmentId, int blockIdx) {
-      return lru.get(new CacheKey(segmentId, blockIdx));
-    }
+      synchronized int size() {
+        return size;
+      }
 
-    synchronized void put(long segmentId, int blockIdx, byte[] rawBlock) {
-      if (rawBlock.length <= BLOCK_CACHE_MAX_BLOCK_BYTES) {
-        lru.put(new CacheKey(segmentId, blockIdx), rawBlock);
+      private static int mixSlot(long kHi, long kLo, byte tag) {
+        long h = kHi ^ Long.rotateLeft(kLo, 23) ^ (tag * 0x9E3779B97F4A7C15L);
+        h ^= (h >>> 33);
+        h *= 0xff51afd7ed558ccdL;
+        h ^= (h >>> 33);
+        return (int) h;
       }
     }
 
-    synchronized void clear() {
-      lru.clear();
+    private static final long[] EMPTY_LONG_ARRAY = new long[0];
+
+    private final Shard[] shards;
+
+    CompactKey128Set() {
+      this.shards = new Shard[SHARDS];
+      for (int i = 0; i < SHARDS; i++) {
+        this.shards[i] = new Shard();
+      }
+    }
+
+    void add(long hi, long lo, boolean native16) {
+      int shardIdx = (int) (hi ^ (hi >>> 32)) & (SHARDS - 1);
+      shards[shardIdx].add(hi, lo, native16);
+    }
+
+    /**
+     * Validates key-count bounds BEFORE allocating sort buffers, frees each shard's hash table as
+     * it extracts entries, sorts in-place, and streams directly into a checksummed {@code SKL1}
+     * file via a 64 KiB buffer (never allocating a duplicate packed {@code byte[]} copy).
+     */
+    void writeSortedLiveKeysAtomically(
+        Path target,
+        Path tmpDir,
+        Path liveDir,
+        @Nullable Path expectedRoot,
+        @Nullable Path forbiddenBase)
+        throws IOException {
+      long totalLong = 0;
+      for (Shard shard : shards) {
+        totalLong += shard.size();
+      }
+      if (totalLong > MAX_LIVE_KEYS) {
+        throw new IOException("SKY5 live key count exceeds limit: " + totalLong);
+      }
+      int total = (int) totalLong;
+      if (total == 0) {
+        PackedKey128Set.EMPTY.writeAtomically(target, tmpDir, liveDir, expectedRoot, forbiddenBase);
+        return;
+      }
+      long[] allHi = new long[total];
+      long[] allLo = new long[total];
+      byte[] allDom = new byte[total];
+      int pos = 0;
+      for (Shard shard : shards) {
+        int sSize = shard.size();
+        if ((long) pos + sSize > MAX_LIVE_KEYS) {
+          throw new IOException("SKY5 live key count exceeds limit: " + ((long) pos + sSize));
+        }
+        if (pos + sSize > allHi.length) {
+          int grown = (int) Math.min(MAX_LIVE_KEYS, Math.max((long) allHi.length * 2, pos + sSize));
+          allHi = Arrays.copyOf(allHi, grown);
+          allLo = Arrays.copyOf(allLo, grown);
+          allDom = Arrays.copyOf(allDom, grown);
+        }
+        pos = shard.extractAndClearInto(allHi, allLo, allDom, pos);
+      }
+      heapSort(allHi, allLo, allDom, pos);
+
+      if (expectedRoot != null) {
+        ensureWritableContainedDirectory(tmpDir, expectedRoot, forbiddenBase);
+        ensureWritableContainedDirectory(liveDir, expectedRoot, forbiddenBase);
+      }
+      byte[] header = new byte[LIVE_KEYS_HEADER_BYTES];
+      ByteBuffer hb = ByteBuffer.wrap(header).order(ByteOrder.BIG_ENDIAN);
+      hb.putInt(LIVE_KEYS_MAGIC);
+      hb.putInt(0);
+      hb.putInt(pos);
+      hb.putInt(0);
+
+      CRC32 crc = new CRC32();
+      crc.update(header);
+
+      Path tmp = tmpDir.resolve("live-" + UUID.randomUUID() + ".tmp");
+      boolean moved = false;
+      try {
+        try (FileChannel ch =
+            FileChannel.open(tmp, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+          SegmentNamespace.writeFully(ch, ByteBuffer.wrap(header), 0);
+          long filePos = LIVE_KEYS_HEADER_BYTES;
+          // 64 KiB streaming chunk buffer (aligned to 17-byte records: 3855 * 17 = 65535 bytes).
+          byte[] chunkBuf = new byte[3855 * LIVE_KEYS_ENTRY_BYTES];
+          ByteBuffer bb = ByteBuffer.wrap(chunkBuf).order(ByteOrder.BIG_ENDIAN);
+          for (int i = 0; i < pos; i++) {
+            if (bb.remaining() < LIVE_KEYS_ENTRY_BYTES) {
+              int len = bb.position();
+              crc.update(chunkBuf, 0, len);
+              SegmentNamespace.writeFully(ch, ByteBuffer.wrap(chunkBuf, 0, len), filePos);
+              filePos += len;
+              bb.clear();
+            }
+            bb.putLong(allHi[i]);
+            bb.putLong(allLo[i]);
+            bb.put(allDom[i]);
+          }
+          if (bb.position() > 0) {
+            int len = bb.position();
+            crc.update(chunkBuf, 0, len);
+            SegmentNamespace.writeFully(ch, ByteBuffer.wrap(chunkBuf, 0, len), filePos);
+            filePos += len;
+          }
+          byte[] footer = new byte[LIVE_KEYS_FOOTER_BYTES];
+          ByteBuffer.wrap(footer).order(ByteOrder.BIG_ENDIAN).putInt((int) crc.getValue());
+          SegmentNamespace.writeFully(ch, ByteBuffer.wrap(footer), filePos);
+          ch.force(/* metaData= */ true);
+        }
+        Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        moved = true;
+        syncDirectoryRequired(liveDir);
+      } finally {
+        if (!moved) {
+          try {
+            Files.deleteIfExists(tmp);
+          } catch (IOException ignored) {
+          }
+        }
+      }
+    }
+
+    private static void heapSort(long[] hi, long[] lo, byte[] dom, int n) {
+      for (int i = (n >>> 1) - 1; i >= 0; i--) {
+        siftDown(hi, lo, dom, i, n);
+      }
+      for (int end = n - 1; end > 0; end--) {
+        swap(hi, lo, dom, 0, end);
+        siftDown(hi, lo, dom, 0, end);
+      }
+    }
+
+    private static void siftDown(long[] hi, long[] lo, byte[] dom, int root, int end) {
+      int cur = root;
+      while (true) {
+        int child = (cur << 1) + 1;
+        if (child >= end) {
+          return;
+        }
+        if (child + 1 < end && compareAt(hi, lo, dom, child, child + 1) < 0) {
+          child++;
+        }
+        if (compareAt(hi, lo, dom, cur, child) >= 0) {
+          return;
+        }
+        swap(hi, lo, dom, cur, child);
+        cur = child;
+      }
+    }
+
+    private static int compareAt(long[] hi, long[] lo, byte[] dom, int i, int j) {
+      int c = Long.compareUnsigned(hi[i], hi[j]);
+      if (c != 0) {
+        return c;
+      }
+      c = Long.compareUnsigned(lo[i], lo[j]);
+      if (c != 0) {
+        return c;
+      }
+      return Byte.compare(dom[i], dom[j]);
+    }
+
+    private static void swap(long[] hi, long[] lo, byte[] dom, int i, int j) {
+      long th = hi[i];
+      hi[i] = hi[j];
+      hi[j] = th;
+      long tl = lo[i];
+      lo[i] = lo[j];
+      lo[j] = tl;
+      byte td = dom[i];
+      dom[i] = dom[j];
+      dom[j] = td;
+    }
+  }
+
+  /**
+   * Immutable sorted 17-byte-per-entry packed key array backed by durable CRC32-verified {@code
+   * v5/live/<manifestFileId>.keys} files. Supports zero-allocation O(log N) lookup and linear-time
+   * union merging during mark-and-sweep GC.
+   */
+  private static final class PackedKey128Set {
+    static final PackedKey128Set EMPTY = new PackedKey128Set(EMPTY_BYTES, 0);
+
+    private final byte[] data;
+    private final int count;
+
+    PackedKey128Set(byte[] data, int count) {
+      this.data = data;
+      this.count = count;
+    }
+
+    boolean contains(Key128 key) {
+      int lo = 0;
+      int hi = count - 1;
+      byte targetDom = (byte) key.domainBit();
+      while (lo <= hi) {
+        int mid = (lo + hi) >>> 1;
+        int off = mid * LIVE_KEYS_ENTRY_BYTES;
+        int c = Long.compareUnsigned(getLongBE(data, off), key.hi);
+        if (c == 0) {
+          c = Long.compareUnsigned(getLongBE(data, off + 8), key.lo);
+          if (c == 0) {
+            c = Byte.compare(data[off + 16], targetDom);
+          }
+        }
+        if (c < 0) {
+          lo = mid + 1;
+        } else if (c > 0) {
+          hi = mid - 1;
+        } else {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    void writeAtomically(
+        Path target,
+        Path tmpDir,
+        Path liveDir,
+        @Nullable Path expectedRoot,
+        @Nullable Path forbiddenBase)
+        throws IOException {
+      if (count > MAX_LIVE_KEYS) {
+        throw new IOException("SKY5 live key count exceeds limit: " + count);
+      }
+      if (expectedRoot != null) {
+        ensureWritableContainedDirectory(tmpDir, expectedRoot, forbiddenBase);
+        ensureWritableContainedDirectory(liveDir, expectedRoot, forbiddenBase);
+      }
+      byte[] header = new byte[LIVE_KEYS_HEADER_BYTES];
+      ByteBuffer hb = ByteBuffer.wrap(header).order(ByteOrder.BIG_ENDIAN);
+      hb.putInt(LIVE_KEYS_MAGIC);
+      hb.putInt(0);
+      hb.putInt(count);
+      hb.putInt(0);
+
+      CRC32 crc = new CRC32();
+      crc.update(header);
+      crc.update(data);
+      byte[] footer = new byte[LIVE_KEYS_FOOTER_BYTES];
+      ByteBuffer.wrap(footer).order(ByteOrder.BIG_ENDIAN).putInt((int) crc.getValue());
+
+      Path tmp = tmpDir.resolve("live-" + UUID.randomUUID() + ".tmp");
+      boolean moved = false;
+      try {
+        try (FileChannel ch =
+            FileChannel.open(tmp, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+          SegmentNamespace.writeFully(ch, ByteBuffer.wrap(header), 0);
+          long pos = LIVE_KEYS_HEADER_BYTES;
+          if (data.length > 0) {
+            SegmentNamespace.writeFully(ch, ByteBuffer.wrap(data), pos);
+            pos += data.length;
+          }
+          SegmentNamespace.writeFully(ch, ByteBuffer.wrap(footer), pos);
+          ch.force(/* metaData= */ true);
+        }
+        Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        moved = true;
+        syncDirectoryRequired(liveDir);
+      } finally {
+        if (!moved) {
+          try {
+            Files.deleteIfExists(tmp);
+          } catch (IOException ignored) {
+          }
+        }
+      }
+    }
+
+    static PackedKey128Set readVerifiedFile(Path path) throws IOException {
+      long maxFileBytes =
+          (long) LIVE_KEYS_HEADER_BYTES
+              + (long) MAX_LIVE_KEYS * LIVE_KEYS_ENTRY_BYTES
+              + LIVE_KEYS_FOOTER_BYTES;
+      try (FileChannel ch = FileChannel.open(path, StandardOpenOption.READ)) {
+        long fileSize = ch.size();
+        if (fileSize < LIVE_KEYS_HEADER_BYTES + LIVE_KEYS_FOOTER_BYTES || fileSize > maxFileBytes) {
+          throw new IOException("Invalid SKY5 live keys file size (" + fileSize + "): " + path);
+        }
+        byte[] header = new byte[LIVE_KEYS_HEADER_BYTES];
+        SegmentNamespace.readFully(ch, ByteBuffer.wrap(header), 0);
+        ByteBuffer hb = ByteBuffer.wrap(header).order(ByteOrder.BIG_ENDIAN);
+        int magic = hb.getInt();
+        int flags = hb.getInt();
+        int count = hb.getInt();
+        int reserved = hb.getInt();
+        if (magic != LIVE_KEYS_MAGIC
+            || flags != 0
+            || reserved != 0
+            || count < 0
+            || count > MAX_LIVE_KEYS) {
+          throw new IOException("Corrupt SKY5 live keys header: " + path);
+        }
+        long expectedLen =
+            (long) LIVE_KEYS_HEADER_BYTES
+                + (long) count * LIVE_KEYS_ENTRY_BYTES
+                + LIVE_KEYS_FOOTER_BYTES;
+        if (fileSize != expectedLen) {
+          throw new IOException("Corrupt SKY5 live keys length: " + path);
+        }
+        byte[] packed = count == 0 ? EMPTY_BYTES : new byte[count * LIVE_KEYS_ENTRY_BYTES];
+        if (packed.length > 0) {
+          SegmentNamespace.readFully(ch, ByteBuffer.wrap(packed), LIVE_KEYS_HEADER_BYTES);
+        }
+        byte[] footer = new byte[LIVE_KEYS_FOOTER_BYTES];
+        SegmentNamespace.readFully(
+            ch, ByteBuffer.wrap(footer), LIVE_KEYS_HEADER_BYTES + (long) packed.length);
+        int expectedCrc = ByteBuffer.wrap(footer).order(ByteOrder.BIG_ENDIAN).getInt();
+        CRC32 crc = new CRC32();
+        crc.update(header);
+        if (packed.length > 0) {
+          crc.update(packed);
+        }
+        if ((int) crc.getValue() != expectedCrc) {
+          throw new IOException("Corrupt SKY5 live keys CRC32: " + path);
+        }
+        long prevHi = 0;
+        long prevLo = 0;
+        byte prevDom = -1;
+        for (int i = 0; i < count; i++) {
+          int off = i * LIVE_KEYS_ENTRY_BYTES;
+          long kHi = getLongBE(packed, off);
+          long kLo = getLongBE(packed, off + 8);
+          byte dom = packed[off + 16];
+          if (dom != 0 && dom != 1) {
+            throw new IOException("Invalid SKY5 live key domain byte in " + path);
+          }
+          if (i > 0) {
+            int cmp = Long.compareUnsigned(kHi, prevHi);
+            if (cmp == 0) {
+              cmp = Long.compareUnsigned(kLo, prevLo);
+              if (cmp == 0) {
+                cmp = Byte.compare(dom, prevDom);
+              }
+            }
+            if (cmp <= 0) {
+              throw new IOException("Unsorted or duplicate SKY5 live key in " + path);
+            }
+          }
+          prevHi = kHi;
+          prevLo = kLo;
+          prevDom = dom;
+        }
+        return new PackedKey128Set(packed, count);
+      }
+    }
+
+    static PackedKey128Set merge(List<PackedKey128Set> sets) throws IOException {
+      if (sets.isEmpty()) {
+        return EMPTY;
+      }
+      PackedKey128Set acc = sets.get(0);
+      for (int i = 1; i < sets.size(); i++) {
+        acc = mergeTwo(acc, sets.get(i));
+      }
+      return acc;
+    }
+
+    private static PackedKey128Set mergeTwo(PackedKey128Set a, PackedKey128Set b)
+        throws IOException {
+      if (a.count == 0) {
+        return b;
+      }
+      if (b.count == 0) {
+        return a;
+      }
+      // Pass 1: compute exact unique union count with zero heap allocation.
+      int ia = 0;
+      int ib = 0;
+      long exactCountLong = 0;
+      while (ia < a.count && ib < b.count) {
+        int cmp =
+            comparePacked(a.data, ia * LIVE_KEYS_ENTRY_BYTES, b.data, ib * LIVE_KEYS_ENTRY_BYTES);
+        if (cmp < 0) {
+          ia++;
+        } else if (cmp > 0) {
+          ib++;
+        } else {
+          ia++;
+          ib++;
+        }
+        exactCountLong++;
+      }
+      exactCountLong += (a.count - ia) + (b.count - ib);
+      if (exactCountLong > MAX_LIVE_KEYS) {
+        throw new IOException("Merged SKY5 live key union exceeds limit: " + exactCountLong);
+      }
+      int exactCount = (int) exactCountLong;
+      // Pass 2: allocate exact-sized output buffer once (no oversized worst-case array or trim).
+      byte[] out = new byte[exactCount * LIVE_KEYS_ENTRY_BYTES];
+      ia = 0;
+      ib = 0;
+      int outCount = 0;
+      while (ia < a.count && ib < b.count) {
+        int offA = ia * LIVE_KEYS_ENTRY_BYTES;
+        int offB = ib * LIVE_KEYS_ENTRY_BYTES;
+        int cmp = comparePacked(a.data, offA, b.data, offB);
+        int dstOff = outCount * LIVE_KEYS_ENTRY_BYTES;
+        if (cmp < 0) {
+          System.arraycopy(a.data, offA, out, dstOff, LIVE_KEYS_ENTRY_BYTES);
+          ia++;
+        } else if (cmp > 0) {
+          System.arraycopy(b.data, offB, out, dstOff, LIVE_KEYS_ENTRY_BYTES);
+          ib++;
+        } else {
+          System.arraycopy(a.data, offA, out, dstOff, LIVE_KEYS_ENTRY_BYTES);
+          ia++;
+          ib++;
+        }
+        outCount++;
+      }
+      if (ia < a.count) {
+        int rem = (a.count - ia) * LIVE_KEYS_ENTRY_BYTES;
+        System.arraycopy(
+            a.data, ia * LIVE_KEYS_ENTRY_BYTES, out, outCount * LIVE_KEYS_ENTRY_BYTES, rem);
+      }
+      if (ib < b.count) {
+        int rem = (b.count - ib) * LIVE_KEYS_ENTRY_BYTES;
+        System.arraycopy(
+            b.data, ib * LIVE_KEYS_ENTRY_BYTES, out, outCount * LIVE_KEYS_ENTRY_BYTES, rem);
+      }
+      return new PackedKey128Set(out, exactCount);
+    }
+
+    private static int comparePacked(byte[] a, int offA, byte[] b, int offB) {
+      int c = Long.compareUnsigned(getLongBE(a, offA), getLongBE(b, offB));
+      if (c != 0) {
+        return c;
+      }
+      c = Long.compareUnsigned(getLongBE(a, offA + 8), getLongBE(b, offB + 8));
+      if (c != 0) {
+        return c;
+      }
+      return Byte.compare(a[offA + 16], b[offB + 16]);
+    }
+  }
+
+  /**
+   * 16-shard byte-bounded thread-safe LRU cache of decompressed payload blocks (64 MiB default
+   * budget across 16 shards = 4 MiB/shard, cutting lock contention 16x under parallel Skyframe
+   * reads and eliminating block-cache thrashing on large packs).
+   */
+  private static final class BlockCache {
+    private record CacheKey(long segmentId, int blockIdx) {}
+
+    private static final class Shard {
+      private final long maxBytes;
+      private final LinkedHashMap<CacheKey, byte[]> lru =
+          new LinkedHashMap<>(128, 0.75f, /* accessOrder= */ true);
+      private long currentBytes = 0;
+
+      Shard(long maxBytes) {
+        this.maxBytes = maxBytes;
+      }
+
+      @Nullable
+      synchronized byte[] get(CacheKey key) {
+        return lru.get(key);
+      }
+
+      synchronized void put(CacheKey key, byte[] rawBlock) {
+        byte[] prev = lru.put(key, rawBlock);
+        if (prev != null) {
+          currentBytes -= prev.length;
+        }
+        currentBytes += rawBlock.length;
+        if (currentBytes > maxBytes) {
+          var it = lru.entrySet().iterator();
+          while (currentBytes > maxBytes && it.hasNext()) {
+            byte[] evicted = it.next().getValue();
+            it.remove();
+            currentBytes -= evicted.length;
+          }
+        }
+      }
+
+      synchronized void clear() {
+        lru.clear();
+        currentBytes = 0;
+      }
+    }
+
+    private final Shard[] shards;
+    private final int shardMask;
+
+    BlockCache(int shardCount, long maxTotalBytes) {
+      int n = Integer.highestOneBit(Math.max(1, shardCount));
+      this.shards = new Shard[n];
+      this.shardMask = n - 1;
+      long perShard = Math.max(BLOCK_CACHE_MAX_BLOCK_BYTES, maxTotalBytes / n);
+      for (int i = 0; i < n; i++) {
+        this.shards[i] = new Shard(perShard);
+      }
+    }
+
+    private Shard shardFor(long segmentId, int blockIdx) {
+      int h = (int) (segmentId ^ (segmentId >>> 32)) * 31 + blockIdx;
+      h ^= (h >>> 16);
+      return shards[h & shardMask];
+    }
+
+    @Nullable
+    byte[] get(long segmentId, int blockIdx) {
+      return shardFor(segmentId, blockIdx).get(new CacheKey(segmentId, blockIdx));
+    }
+
+    void put(long segmentId, int blockIdx, byte[] rawBlock) {
+      if (rawBlock.length <= BLOCK_CACHE_MAX_BLOCK_BYTES) {
+        shardFor(segmentId, blockIdx).put(new CacheKey(segmentId, blockIdx), rawBlock);
+      }
+    }
+
+    void clear() {
+      for (Shard s : shards) {
+        s.clear();
+      }
     }
   }
 
@@ -1303,6 +2420,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     final String name;
     final Path path;
     final long segmentId;
+    final long fileSize;
     final long blockTableOffset;
     final int blockCount;
     final long prefixDirOffset;
@@ -1474,6 +2592,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
                 segPath.getFileName().toString(),
                 segPath,
                 NEXT_SEGMENT_ID.getAndIncrement(),
+                size,
                 blockTableOffset,
                 blockCount,
                 prefixDirOffset,
@@ -1495,6 +2614,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
         String name,
         Path path,
         long segmentId,
+        long fileSize,
         long blockTableOffset,
         int blockCount,
         long prefixDirOffset,
@@ -1506,6 +2626,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       this.name = name;
       this.path = path;
       this.segmentId = segmentId;
+      this.fileSize = fileSize;
       this.blockTableOffset = blockTableOffset;
       this.blockCount = blockCount;
       this.prefixDirOffset = prefixDirOffset;
@@ -1814,10 +2935,30 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       }
     }
 
+    boolean canAppend(int payloadLen) {
+      if (entryCount >= maxIndexEntriesPerPackForCompaction) {
+        return false;
+      }
+      if (payloadLen == 0) {
+        return true;
+      }
+      int extraBlocksNeeded;
+      if (payloadLen > BLOCK_TARGET_BYTES) {
+        extraBlocksNeeded = (rawBlockLen > 0 ? 1 : 0) + 1;
+      } else {
+        extraBlocksNeeded = (rawBlockLen + payloadLen > BLOCK_TARGET_BYTES) ? 2 : 1;
+      }
+      return blockCount + extraBlocksNeeded <= MAX_BLOCK_COUNT;
+    }
+
+    int entryCount() {
+      return entryCount;
+    }
+
     void appendSortedEntry(Key128 key, byte[] payload, int valCrc32) throws IOException {
-      if (entryCount >= MAX_INDEX_ENTRIES) {
+      if (entryCount >= maxIndexEntriesPerPackForCompaction) {
         throw new PackLimitExceededException(
-            "Compacted SKY5 entry count exceeds limit: " + MAX_INDEX_ENTRIES);
+            "Compacted SKY5 entry count exceeds limit: " + maxIndexEntriesPerPackForCompaction);
       }
       int blockIdx;
       int offsetInBlock;
@@ -2088,8 +3229,10 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     private int rawBlockLen = 0;
     private List<BlockMeta> stagedBlocks = new ArrayList<>();
     private List<StagedRecord> stagedRecords = new ArrayList<>();
-    private Map<Key128, StagedRecord> stagedIndex = new HashMap<>();
+    private volatile ConcurrentHashMap<Key128, StagedRecord> stagedIndex =
+        new ConcurrentHashMap<>();
     private Set<String> deduplicatedBaseSegments = new HashSet<>();
+    private volatile Set<String> deduplicatedLocalSegments = ConcurrentHashMap.newKeySet();
 
     SegmentNamespace(
         Path dir,
@@ -2126,6 +3269,15 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
 
     int loadedSegmentCount() {
       return loadedSegments.size();
+    }
+
+    long loadedTotalBytes() {
+      long total = 0;
+      ImmutableList<MappedSegment> snap = loadedSegments;
+      for (int i = 0; i < snap.size(); i++) {
+        total += snap.get(i).fileSize;
+      }
+      return total;
     }
 
     int openSegmentHandleCount() {
@@ -2166,8 +3318,14 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       Set<String> onDiskNames = new HashSet<>();
       try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir, "seg-*.pack")) {
         for (Path p : stream) {
+          String name = p.getFileName().toString();
+          if (!isManagedSegmentFilename(name)
+              || Files.isSymbolicLink(p)
+              || !Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) {
+            continue;
+          }
           allOnDisk.add(p);
-          onDiskNames.add(p.getFileName().toString());
+          onDiskNames.add(name);
         }
       } catch (DirectoryIteratorException e) {
         throw e.getCause();
@@ -2346,15 +3504,70 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       }
       int crc32 = computeCrc32(serializedBytes);
 
+      // Lock-free parallel exact deduplication fast path for non-pruneable chunk namespaces:
+      // Decompresses and verifies exact payload bytes + CRC32 outside writeLock across all CPU
+      // cores using the 16-shard 64 MiB BlockCache, preserving full immutable-record conflict and
+      // disk-corruption detection while eliminating writeLock serialization.
+      if (!pruneable && !stagedIndex.containsKey(key)) {
+        String localSeg = verifyAbsentOrEqualAndFindSegment(key, serializedBytes, crc32);
+        if (localSeg != null) {
+          if (!stagedIndex.containsKey(key)) {
+            if (baseNs != null) {
+              baseNs.verifyAbsentOrEqual(key, serializedBytes, crc32);
+            }
+            if (!deduplicatedLocalSegments.contains(localSeg)) {
+              synchronized (writeLock) {
+                if (closed) {
+                  throw new IOException("Local analysis cache namespace is closed: " + dirName());
+                }
+                StagedRecord staged = stagedIndex.get(key);
+                if (staged != null) {
+                  verifyStagedEqualLocked(staged, serializedBytes, crc32);
+                  return false;
+                }
+                deduplicatedLocalSegments.add(localSeg);
+              }
+            }
+            return false;
+          }
+        } else if (baseNs != null && allowDedupFromBase) {
+          String baseSeg = baseNs.verifyAbsentOrEqualAndFindSegment(key, serializedBytes, crc32);
+          if (baseSeg != null) {
+            synchronized (writeLock) {
+              if (closed) {
+                throw new IOException("Local analysis cache namespace is closed: " + dirName());
+              }
+              StagedRecord staged = stagedIndex.get(key);
+              if (staged != null) {
+                verifyStagedEqualLocked(staged, serializedBytes, crc32);
+                return false;
+              }
+              if (!loadedSegments.isEmpty()) {
+                String concurrentLocal =
+                    verifyAbsentOrEqualAndFindSegment(key, serializedBytes, crc32);
+                if (concurrentLocal != null) {
+                  deduplicatedLocalSegments.add(concurrentLocal);
+                  return false;
+                }
+              }
+              deduplicatedBaseSegments.add(baseSeg);
+            }
+            return false;
+          }
+        }
+      }
+
       synchronized (writeLock) {
         if (closed) {
           throw new IOException("Local analysis cache namespace is closed: " + dirName());
         }
-        boolean alreadyCommittedLocally = verifyAbsentOrEqual(key, serializedBytes, crc32);
-        if (alreadyCommittedLocally && !pruneable) {
+        String alreadyCommittedLocalSeg =
+            verifyAbsentOrEqualAndFindSegment(key, serializedBytes, crc32);
+        if (alreadyCommittedLocalSeg != null && !pruneable) {
           if (baseNs != null) {
             baseNs.verifyAbsentOrEqual(key, serializedBytes, crc32);
           }
+          deduplicatedLocalSegments.add(alreadyCommittedLocalSeg);
           return false;
         }
         StagedRecord staged = stagedIndex.get(key);
@@ -2378,7 +3591,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
           // For pruneable invalidation namespaces, we still stage already-committed records so
           // flushStagedSegment() can re-publish them under gc.lock if a concurrent compactor
           // pruned the snapshot directory before publication.
-          return !alreadyCommittedLocally;
+          return alreadyCommittedLocalSeg == null;
         } catch (IOException e) {
           abortStagingLocked();
           throw e;
@@ -2550,6 +3763,12 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
           throw new IOException("Local analysis cache namespace is closed: " + dirName());
         }
         try {
+          // ALWAYS refresh local segments under gc.lock + writeLock before validating deduplicated
+          // dependencies (including the all-deduplicated fast path) so concurrent cross-process GC
+          // or compaction cannot silently sweep or replace a locally deduplicated chunk prior to
+          // manifest publication.
+          refreshLocked();
+
           if (!deduplicatedBaseSegments.isEmpty()) {
             Set<String> liveBaseSegs =
                 baseNs != null ? new HashSet<>(baseNs.getLoadedSegmentNamesSorted()) : Set.of();
@@ -2560,6 +3779,16 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
               }
             }
           }
+          if (!deduplicatedLocalSegments.isEmpty()) {
+            Set<String> liveLocalSegs = new HashSet<>(getLoadedSegmentNamesSorted());
+            for (String reqLocalSeg : deduplicatedLocalSegments) {
+              if (!liveLocalSegs.contains(reqLocalSeg)) {
+                throw new IOException(
+                    "Local chunk segment used for deduplication vanished before flush: "
+                        + reqLocalSeg);
+              }
+            }
+          }
           if (stagingChannel == null || stagedRecords.isEmpty()) {
             // Re-establish durability of existing namespace directory entries even when all writes
             // were deduplicated locally, so a prior failed publication dir sync cannot be bypassed
@@ -2567,7 +3796,6 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
             syncNamespaceDurabilityChainLocked(/* requireDirExists= */ !pruneable);
             return;
           }
-          refreshLocked();
 
           // Single-pass block-by-block validation + conflict verification under gc.lock +
           // writeLock. stagedRecords are appended in monotonic blockIdx order (aside from -1).
@@ -2749,15 +3977,15 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     }
 
     /**
-     * K-way merges all currently loaded segments into a single sorted, zstd-compressed {@code SKY5}
-     * packfile using O(K) RAM via {@link StreamingCompactionWriter}. Installs the replacement
-     * mapping before best-effort deletion of superseded files so failure during unlink never leaks
-     * the replacement Arena or leaves stale in-memory membership.
+     * K-way merges all currently loaded segments into one or more sorted, zstd-compressed {@code
+     * SKY5} packfiles using O(K) RAM via {@link StreamingCompactionWriter}, rolling over
+     * automatically to additional packfiles if live entries exceed single-pack capacity. When
+     * {@code liveKeyFilter} is non-null, drops unreachable entries without decompressing their
+     * payloads (mark-and-sweep GC) and runs even on a single oversized segment.
      *
-     * @return {@code true} if segments were compacted, {@code false} if skipped (<2 segments or
-     *     merged output exceeds single-pack limits).
+     * @return {@code true} if segments were rewritten and installed, {@code false} if skipped.
      */
-    boolean compactToSingleSegment() throws IOException {
+    boolean compactNamespace(@Nullable PackedKey128Set liveKeyFilter) throws IOException {
       synchronized (writeLock) {
         if (closed) {
           throw new IOException("Local analysis cache namespace is closed: " + dirName());
@@ -2770,12 +3998,12 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
         }
         refreshLocked();
         ImmutableList<MappedSegment> oldSegs = loadedSegments;
-        if (oldSegs.size() < 2) {
+        if (oldSegs.isEmpty() || (liveKeyFilter == null && oldSegs.size() < 2)) {
           return false;
         }
 
         List<MappedSegment> retained = new ArrayList<>(oldSegs.size());
-        MappedSegment compacted = null;
+        List<MappedSegment> published = new ArrayList<>();
         boolean installed = false;
         try {
           for (MappedSegment seg : oldSegs) {
@@ -2796,11 +4024,20 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
             }
           }
 
-          try (StreamingCompactionWriter writer =
-              new StreamingCompactionWriter(dir, tmpDir, expectedRoot, forbiddenBase, blockCache)) {
+          StreamingCompactionWriter writer =
+              new StreamingCompactionWriter(dir, tmpDir, expectedRoot, forbiddenBase, blockCache);
+          try {
             while (!pq.isEmpty()) {
               SegCursor first = pq.poll();
               Key128 key = first.currentKey;
+              if (liveKeyFilter != null && !liveKeyFilter.contains(key)) {
+                // Dead key during mark-and-sweep GC: skip without decompressing its payload block!
+                advanceCursor(pq, first);
+                while (!pq.isEmpty() && pq.peek().currentKey.equals(key)) {
+                  advanceCursor(pq, pq.poll());
+                }
+                continue;
+              }
               LookupHit hit = first.seg.readHitAtRetained(first.entryIdx);
               byte[] payload = first.seg.readPayloadRetained(hit);
               advanceCursor(pq, first);
@@ -2817,20 +4054,27 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
                 }
                 advanceCursor(pq, dup);
               }
+              if (!writer.canAppend(payload.length)) {
+                published.add(writer.finishAndPublish());
+                writer.close();
+                writer =
+                    new StreamingCompactionWriter(
+                        dir, tmpDir, expectedRoot, forbiddenBase, blockCache);
+              }
               writer.appendSortedEntry(key, payload, hit.valCrc32());
             }
-            compacted = writer.finishAndPublish();
-          } catch (PackLimitExceededException limitHit) {
-            // Merged union exceeds single-pack capacity; keep existing valid segments intact and
-            // allow manifest/invalidation retention to proceed cleanly.
-            return false;
+            if (writer.entryCount() > 0 || published.isEmpty()) {
+              published.add(writer.finishAndPublish());
+            }
+          } finally {
+            writer.close();
           }
 
-          // Install replacement BEFORE deleting superseded files so an unlink error cannot leak
-          // compacted's Arena or leave stale membership. Note: writer.finishAndPublish() has
-          // already verified all replacement blocks/values and called syncDirectoryRequired(dir).
+          // Install replacements BEFORE deleting superseded files so an unlink error cannot leak
+          // any new Arena or leave stale membership. Every replacement pack was already fully
+          // verified and directory-synced by finishAndPublish().
           ImmutableList<MappedSegment> prevLoaded = loadedSegments;
-          loadedSegments = ImmutableList.of(compacted);
+          loadedSegments = ImmutableList.copyOf(published);
           installed = true;
 
           for (MappedSegment old : retained) {
@@ -2846,8 +4090,10 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
           }
           return true;
         } finally {
-          if (compacted != null && !installed) {
-            compacted.close();
+          if (!installed) {
+            for (MappedSegment seg : published) {
+              seg.close();
+            }
           }
           for (MappedSegment seg : retained) {
             seg.release();
@@ -2891,8 +4137,9 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       rawBlockLen = 0;
       stagedBlocks = new ArrayList<>();
       stagedRecords = new ArrayList<>();
-      stagedIndex = new HashMap<>();
+      stagedIndex = new ConcurrentHashMap<>();
       deduplicatedBaseSegments = new HashSet<>();
+      deduplicatedLocalSegments = ConcurrentHashMap.newKeySet();
     }
 
     @Override

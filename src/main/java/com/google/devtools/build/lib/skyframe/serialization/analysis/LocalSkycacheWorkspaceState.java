@@ -31,6 +31,7 @@ import com.google.devtools.build.lib.util.StringEncoding;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -44,6 +45,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
@@ -501,90 +503,91 @@ final class LocalSkycacheWorkspaceState {
       }
     }
 
-    ImmutableList<String> bazelIgnorePrefixes = loadBazelIgnorePrefixes(workspaceRoot);
-    List<String> excludePathspecs = new ArrayList<>();
-    if (!bazelIgnorePrefixes.isEmpty()) {
-      excludePathspecs.add("--");
-      excludePathspecs.add(".");
-      for (String prefix : bazelIgnorePrefixes) {
-        excludePathspecs.add(":(exclude)" + prefix);
-      }
-    }
-
-    // 2. Untracked non-ignored files (already cwd/workspace-relative, skipping .bazelignore trees).
-    List<String> untrackedArgs = new ArrayList<>();
-    untrackedArgs.add("ls-files");
-    untrackedArgs.add("--others");
-    untrackedArgs.add("--exclude-standard");
-    untrackedArgs.add("-z");
-    untrackedArgs.addAll(excludePathspecs);
-    GitResult untrackedRes = runGit(workspaceRoot, untrackedArgs.toArray(new String[0]));
-    if (untrackedRes.exitCode != 0) {
-      throw new IOException("git ls-files --others failed: " + untrackedRes.stderrString());
+    // 2. Untracked non-ignored files (already cwd/workspace-relative).
+    //    NOTE: Do NOT exclude .bazelignore directories here: in Bazel, .bazelignore only controls
+    //    package discovery, whereas a parent BUILD file can still explicitly load() a .bzl file
+    //    located beneath an ignored directory.
+    GitResult untrackedRes =
+        runGit(workspaceRoot, "ls-files", "--others", "--exclude-standard", "-z");
+    if (untrackedRes.exitCode != 0 || !untrackedRes.stderrString().trim().isEmpty()) {
+      throw new IOException(
+          "git ls-files --others failed or emitted incomplete-enumeration diagnostics: "
+              + untrackedRes.stderrString().trim());
     }
     for (byte[] rawPathBytes : splitNullTerminatedBytes(untrackedRes.stdout)) {
       if (rawPathBytes.length == 0) {
         continue;
       }
       String internalPath = new String(rawPathBytes, ISO_8859_1);
-      if (!isBazelIgnored(internalPath, bazelIgnorePrefixes)
-          && !isBazelConvenienceSymlink(workspaceRoot, internalPath, outputBase, execRoot)) {
-        structuralOrUntracked.add(internalPath);
+      if (isBazelConvenienceSymlink(workspaceRoot, internalPath, outputBase, execRoot)) {
+        continue;
       }
+      if (isOpaqueUntrackedDirectory(workspaceRoot, internalPath)) {
+        throw new IOException(
+            "Untracked nested Git repository / opaque directory detected ("
+                + internalPath
+                + "); Local Skycache fails closed.");
+      }
+      structuralOrUntracked.add(internalPath);
     }
 
-    // 3. H6: Ignored untracked files (excluding .bazelignore trees that Bazel never reads) —
-    //    FAIL CLOSED if enumeration fails!
-    List<String> ignoredArgs = new ArrayList<>();
-    ignoredArgs.add("ls-files");
-    ignoredArgs.add("--others");
-    ignoredArgs.add("--ignored");
-    ignoredArgs.add("--exclude-standard");
-    ignoredArgs.add("-z");
-    ignoredArgs.addAll(excludePathspecs);
-    GitResult ignoredRes = runGit(workspaceRoot, ignoredArgs.toArray(new String[0]));
-    if (ignoredRes.exitCode != 0) {
+    // 3. H6: Ignored untracked files — FAIL CLOSED if enumeration fails or emits diagnostics!
+    GitResult ignoredRes =
+        runGit(workspaceRoot, "ls-files", "--others", "--ignored", "--exclude-standard", "-z");
+    if (ignoredRes.exitCode != 0 || !ignoredRes.stderrString().trim().isEmpty()) {
       throw new IOException(
-          "Unable to enumerate ignored workspace inputs: " + ignoredRes.stderrString());
+          "Unable to enumerate ignored workspace inputs cleanly: "
+              + ignoredRes.stderrString().trim());
     }
     for (byte[] rawPathBytes : splitNullTerminatedBytes(ignoredRes.stdout)) {
       if (rawPathBytes.length == 0) {
         continue;
       }
       String internalPath = new String(rawPathBytes, ISO_8859_1);
-      if (!isBazelIgnored(internalPath, bazelIgnorePrefixes)
-          && !isBazelConvenienceSymlink(workspaceRoot, internalPath, outputBase, execRoot)) {
-        structuralOrUntracked.add(internalPath);
+      if (isBazelConvenienceSymlink(workspaceRoot, internalPath, outputBase, execRoot)) {
+        continue;
       }
+      if (isOpaqueUntrackedDirectory(workspaceRoot, internalPath)) {
+        throw new IOException(
+            "Ignored nested Git repository / opaque directory detected ("
+                + internalPath
+                + "); Local Skycache fails closed.");
+      }
+      structuralOrUntracked.add(internalPath);
     }
 
     modifiedInPlace.removeAll(structuralOrUntracked);
 
-    // 3b. Determine which ancestor directories actually changed existence/type (created, deleted,
-    //     or switched between directory and file/symlink). Directories that already existed as
-    //     real trees in the baseline commit and still exist as real directories now do NOT have
-    //     changed file-state, avoiding over-invalidation of sibling packages under shared parents
-    //     like `absl/` while staying 100% sound for H1 (negative glob existence checks on new
-    //     subdirectories).
+    // 3b. Determine which ancestor directories actually changed existence/type using a SINGLE
+    //     batched `git cat-file --batch-check=%(objecttype)` invocation instead of one subprocess
+    //     per directory. Directories that already existed as real trees in the baseline commit and
+    //     still exist as real directories now do NOT have changed file-state, avoiding
+    //     over-invalidation of sibling packages while staying 100% sound for H1.
     Set<String> changedStructuralDirs = new LinkedHashSet<>();
     if (!structuralOrUntracked.isEmpty()) {
       GitResult prefixRes = runGit(workspaceRoot, "rev-parse", "--show-prefix");
-      String wsPrefix = prefixRes.exitCode == 0 ? prefixRes.stdoutString().trim() : "";
-      Map<String, Boolean> baselineTreeCache = new TreeMap<>();
+      LinkedHashSet<String> uniqueDirs = new LinkedHashSet<>();
+      for (String internalPath : structuralOrUntracked) {
+        String dir = parentInternalDir(internalPath);
+        while (!dir.isEmpty() && uniqueDirs.add(dir)) {
+          dir = parentInternalDir(dir);
+        }
+      }
+      // Fail-safe: if `git rev-parse --show-prefix` fails, NEVER substitute an empty prefix (which
+      // could falsely match an unrelated root-level tree in a nested workspace); leave the cache
+      // empty so every candidate ancestor directory is conservatively marked changed.
+      Map<String, Boolean> baselineTreeCache =
+          prefixRes.exitCode == 0
+              ? batchCheckBaselineTrees(
+                  workspaceRoot,
+                  baselineCommitSha,
+                  stripTrailingLineBreaks(new String(prefixRes.stdout, ISO_8859_1)),
+                  uniqueDirs)
+              : Map.of();
       for (String internalPath : structuralOrUntracked) {
         String dir = parentInternalDir(internalPath);
         while (!dir.isEmpty()) {
-          Boolean cached = baselineTreeCache.get(dir);
-          boolean existedInBaseline;
-          if (cached != null) {
-            existedInBaseline = cached;
-          } else {
-            String spec =
-                baselineCommitSha + ":" + wsPrefix + StringEncoding.internalToPlatform(dir);
-            GitResult r = runGit(workspaceRoot, "cat-file", "-t", spec);
-            existedInBaseline = r.exitCode == 0 && r.stdoutString().trim().equals("tree");
-            baselineTreeCache.put(dir, existedInBaseline);
-          }
+          boolean existedInBaseline = Boolean.TRUE.equals(baselineTreeCache.get(dir));
           Path currentDir = workspaceRoot.resolve(StringEncoding.internalToPlatform(dir));
           boolean existsNow = Files.isDirectory(currentDir, LinkOption.NOFOLLOW_LINKS);
           if (existedInBaseline && existsNow) {
@@ -607,6 +610,7 @@ final class LocalSkycacheWorkspaceState {
     allChanged.addAll(structuralOrUntracked);
     Collections.sort(allChanged);
 
+    byte[] hashBuf = new byte[64 * 1024];
     for (String internalRel : allChanged) {
       putLengthPrefixed(fpHasher, (modifiedInPlace.contains(internalRel) ? "M:" : "S:") + internalRel);
       Path p = workspaceRoot.resolve(StringEncoding.internalToPlatform(internalRel));
@@ -618,8 +622,19 @@ final class LocalSkycacheWorkspaceState {
       } else if (Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) {
         fpHasher.putByte((byte) 'F');
         fpHasher.putByte((byte) (Files.isExecutable(p) ? 'X' : '-'));
-        byte[] content = Files.readAllBytes(p);
-        fpHasher.putInt(content.length).putBytes(content);
+        long size = Files.size(p);
+        fpHasher.putLong(size);
+        long totalRead = 0;
+        try (InputStream in = Files.newInputStream(p)) {
+          int n;
+          while ((n = in.read(hashBuf)) != -1) {
+            fpHasher.putBytes(hashBuf, 0, n);
+            totalRead += n;
+          }
+        }
+        if (totalRead != size) {
+          throw new IOException("Workspace file changed size while fingerprinting: " + p);
+        }
       } else if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
         fpHasher.putByte((byte) 'D');
       } else {
@@ -634,44 +649,25 @@ final class LocalSkycacheWorkspaceState {
         fpHasher.hash().toString());
   }
 
+  private static boolean isOpaqueUntrackedDirectory(Path workspaceRoot, String internalPath) {
+    if (internalPath.endsWith("/")) {
+      return true;
+    }
+    Path p = workspaceRoot.resolve(StringEncoding.internalToPlatform(internalPath));
+    return Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS);
+  }
+
   private static String parentInternalDir(String internalPath) {
     int lastSlash = internalPath.lastIndexOf('/');
     return lastSlash <= 0 ? "" : internalPath.substring(0, lastSlash);
   }
 
-  private static ImmutableList<String> loadBazelIgnorePrefixes(Path workspaceRoot)
-      throws IOException {
-    Path ignoreFile = workspaceRoot.resolve(".bazelignore");
-    if (!Files.isRegularFile(ignoreFile, LinkOption.NOFOLLOW_LINKS)) {
-      return ImmutableList.of();
+  private static String stripTrailingLineBreaks(String s) {
+    int end = s.length();
+    while (end > 0 && (s.charAt(end - 1) == '\n' || s.charAt(end - 1) == '\r')) {
+      end--;
     }
-    ImmutableList.Builder<String> prefixes = ImmutableList.builder();
-    for (String rawLine : Files.readAllLines(ignoreFile, UTF_8)) {
-      String line = rawLine.trim();
-      if (line.isEmpty() || line.startsWith("#")) {
-        continue;
-      }
-      while (line.startsWith("./")) {
-        line = line.substring(2);
-      }
-      while (line.endsWith("/")) {
-        line = line.substring(0, line.length() - 1);
-      }
-      if (!line.isEmpty()) {
-        prefixes.add(line);
-      }
-    }
-    return prefixes.build();
-  }
-
-  private static boolean isBazelIgnored(
-      String internalPath, ImmutableList<String> bazelIgnorePrefixes) {
-    for (String prefix : bazelIgnorePrefixes) {
-      if (internalPath.equals(prefix) || internalPath.startsWith(prefix + "/")) {
-        return true;
-      }
-    }
-    return false;
+    return s.substring(0, end);
   }
 
   /**
@@ -735,7 +731,7 @@ final class LocalSkycacheWorkspaceState {
     return out;
   }
 
-  private record GitResult(int exitCode, byte[] stdout, byte[] stderr) {
+  record GitResult(int exitCode, byte[] stdout, byte[] stderr) {
     String stdoutString() {
       return new String(stdout, UTF_8);
     }
@@ -745,41 +741,236 @@ final class LocalSkycacheWorkspaceState {
     }
   }
 
-  private static GitResult runGit(Path workspaceRoot, String... args) {
+  /**
+   * Checks whether each candidate workspace directory existed as a Git {@code tree} in {@code
+   * baselineCommitSha} using a single {@code git cat-file --batch-check=%(objecttype)} subprocess.
+   * Preserves raw byte-oriented internal path bytes ({@code ISO_8859_1}) so non-ASCII paths are
+   * never double-encoded on Linux. Any path containing whitespace or line breaks falls back to an
+   * individual {@code cat-file -t} check.
+   */
+  private static Map<String, Boolean> batchCheckBaselineTrees(
+      Path workspaceRoot,
+      String baselineCommitSha,
+      String wsPrefixInternal,
+      Set<String> uniqueDirs) {
+    Map<String, Boolean> result = new TreeMap<>();
+    if (uniqueDirs.isEmpty()) {
+      return result;
+    }
+    List<String> batchDirs = new ArrayList<>(uniqueDirs.size());
+    ByteArrayOutputStream stdinBytes = new ByteArrayOutputStream();
+    for (String dir : uniqueDirs) {
+      String rawSpecInternal = baselineCommitSha + ":" + wsPrefixInternal + dir;
+      if (containsBatchUnsafeChar(rawSpecInternal)) {
+        String platformSpec =
+            baselineCommitSha + ":" + StringEncoding.internalToPlatform(wsPrefixInternal + dir);
+        GitResult r = runGit(workspaceRoot, "cat-file", "-t", platformSpec);
+        result.put(dir, r.exitCode == 0 && r.stdoutString().trim().equals("tree"));
+      } else {
+        batchDirs.add(dir);
+        byte[] bytes = (rawSpecInternal + "\n").getBytes(ISO_8859_1);
+        stdinBytes.write(bytes, 0, bytes.length);
+      }
+    }
+    if (batchDirs.isEmpty()) {
+      return result;
+    }
+    GitResult batchRes =
+        runGitWithStdin(
+            workspaceRoot, stdinBytes.toByteArray(), "cat-file", "--batch-check=%(objecttype)");
+    if (batchRes.exitCode == 0) {
+      String[] lines = batchRes.stdoutString().split("\n", -1);
+      if (lines.length == batchDirs.size() + 1 && lines[batchDirs.size()].isEmpty()) {
+        for (int i = 0; i < batchDirs.size(); i++) {
+          result.put(batchDirs.get(i), lines[i].trim().equals("tree"));
+        }
+        return result;
+      }
+    }
+    // Conservative fallback if batch output was unexpected: mark unknown (false) so caller
+    // invalidates the ancestor directory rather than risking under-invalidation.
+    for (String dir : batchDirs) {
+      result.put(dir, false);
+    }
+    return result;
+  }
+
+  private static boolean containsBatchUnsafeChar(String s) {
+    for (int i = 0; i < s.length(); i++) {
+      char c = s.charAt(i);
+      if (c == '\n' || c == '\r' || c == ' ' || c == '\t' || c == '\0') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  @FunctionalInterface
+  interface GitCommandRunner {
+    GitResult run(Path workspaceRoot, @Nullable byte[] stdinData, String... args);
+  }
+
+  private static volatile GitCommandRunner gitCommandRunner =
+      LocalSkycacheWorkspaceState::defaultRunGitWithStdin;
+
+  static void setGitCommandRunnerForTesting(@Nullable GitCommandRunner runner) {
+    gitCommandRunner =
+        runner != null ? runner : LocalSkycacheWorkspaceState::defaultRunGitWithStdin;
+  }
+
+  static GitResult defaultRunGitWithStdin(
+      Path workspaceRoot, @Nullable byte[] stdinData, String... args) {
     List<String> cmd = new ArrayList<>(args.length + 3);
     cmd.add("git");
     cmd.add("-C");
     cmd.add(workspaceRoot.toString());
     cmd.addAll(Arrays.asList(args));
+    return runCommandWithDeadline(cmd, stdinData, /* timeoutMillis= */ 30_000L);
+  }
+
+  private static GitResult runGit(Path workspaceRoot, String... args) {
+    return runGitWithStdin(workspaceRoot, null, args);
+  }
+
+  private static GitResult runGitWithStdin(
+      Path workspaceRoot, @Nullable byte[] stdinData, String... args) {
+    return gitCommandRunner.run(workspaceRoot, stdinData, args);
+  }
+
+  /**
+   * Executes a subprocess with one strict overall wall-clock deadline covering process exit AND
+   * complete stdout/stderr/stdin I/O. Fails closed ({@code exitCode == -1}) on timeout, stream I/O
+   * error, or incomplete stdout/stderr consumption. All potentially blocking termination and
+   * descendant cleanup runs asynchronously off the caller thread so foreground wait never exceeds
+   * the configured deadline even when stdin is blocked by an inherited descendant pipe.
+   */
+  static GitResult runCommandWithDeadline(
+      List<String> cmd, @Nullable byte[] stdinData, long timeoutMillis) {
+    long deadlineNanos =
+        System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeoutMillis));
+    Process proc = null;
     try {
-      Process proc = new ProcessBuilder(cmd).start();
+      proc = new ProcessBuilder(cmd).start();
+      Process p = proc;
       ByteArrayOutputStream stdoutBuf = new ByteArrayOutputStream();
       ByteArrayOutputStream stderrBuf = new ByteArrayOutputStream();
+      AtomicReference<IOException> outError = new AtomicReference<>();
+      AtomicReference<IOException> errError = new AtomicReference<>();
+      AtomicReference<IOException> inError = new AtomicReference<>();
+
+      Thread outThread =
+          new Thread(
+              () -> {
+                try (InputStream out = p.getInputStream()) {
+                  out.transferTo(stdoutBuf);
+                } catch (IOException e) {
+                  outError.compareAndSet(null, e);
+                }
+              });
+      outThread.setDaemon(true);
+      outThread.start();
+
       Thread errThread =
           new Thread(
               () -> {
-                try (InputStream err = proc.getErrorStream()) {
+                try (InputStream err = p.getErrorStream()) {
                   err.transferTo(stderrBuf);
-                } catch (IOException ignored) {
+                } catch (IOException e) {
+                  errError.compareAndSet(null, e);
                 }
               });
       errThread.setDaemon(true);
       errThread.start();
-      try (InputStream out = proc.getInputStream()) {
-        out.transferTo(stdoutBuf);
+
+      Thread inThread = null;
+      if (stdinData != null) {
+        inThread =
+            new Thread(
+                () -> {
+                  try (OutputStream in = p.getOutputStream()) {
+                    in.write(stdinData);
+                  } catch (IOException e) {
+                    inError.compareAndSet(null, e);
+                  }
+                });
+        inThread.setDaemon(true);
+        inThread.start();
+      } else {
+        p.getOutputStream().close();
       }
-      boolean finished = proc.waitFor(30, TimeUnit.SECONDS);
-      errThread.join(5000);
+
+      long remNanos = deadlineNanos - System.nanoTime();
+      boolean finished = remNanos > 0 && p.waitFor(remNanos, TimeUnit.NANOSECONDS);
       if (!finished) {
-        proc.destroyForcibly();
+        reapProcessAsync(p);
         return new GitResult(-1, new byte[0], "git command timed out".getBytes(UTF_8));
       }
-      return new GitResult(proc.exitValue(), stdoutBuf.toByteArray(), stderrBuf.toByteArray());
+
+      joinUntil(outThread, deadlineNanos);
+      joinUntil(errThread, deadlineNanos);
+      if (inThread != null) {
+        joinUntil(inThread, deadlineNanos);
+      }
+
+      if (outThread.isAlive() || errThread.isAlive() || (inThread != null && inThread.isAlive())) {
+        reapProcessAsync(p);
+        return new GitResult(
+            -1, new byte[0], "git subprocess stream drain exceeded deadline".getBytes(UTF_8));
+      }
+      if (outError.get() != null) {
+        return new GitResult(
+            -1,
+            new byte[0],
+            ("git stdout read failed: " + outError.get().getMessage()).getBytes(UTF_8));
+      }
+      if (errError.get() != null) {
+        return new GitResult(
+            -1,
+            new byte[0],
+            ("git stderr read failed: " + errError.get().getMessage()).getBytes(UTF_8));
+      }
+      if (inError.get() != null && p.exitValue() == 0) {
+        return new GitResult(
+            -1,
+            new byte[0],
+            ("git stdin write failed: " + inError.get().getMessage()).getBytes(UTF_8));
+      }
+      return new GitResult(p.exitValue(), stdoutBuf.toByteArray(), stderrBuf.toByteArray());
     } catch (IOException | InterruptedException e) {
+      if (proc != null) {
+        reapProcessAsync(proc);
+      }
       if (e instanceof InterruptedException) {
         Thread.currentThread().interrupt();
       }
       return new GitResult(-1, new byte[0], String.valueOf(e.getMessage()).getBytes(UTF_8));
     }
+  }
+
+  private static void reapProcessAsync(Process proc) {
+    Thread reaper =
+        new Thread(
+            () -> {
+              try {
+                proc.descendants().forEach(ProcessHandle::destroyForcibly);
+              } catch (Throwable ignored) {
+              }
+              try {
+                proc.destroyForcibly();
+              } catch (Throwable ignored) {
+              }
+            });
+    reaper.setDaemon(true);
+    reaper.start();
+  }
+
+  private static void joinUntil(Thread t, long deadlineNanos) throws InterruptedException {
+    long remNanos = deadlineNanos - System.nanoTime();
+    if (remNanos <= 0) {
+      return;
+    }
+    long millis = remNanos / 1_000_000L;
+    int nanos = (int) (remNanos % 1_000_000L);
+    t.join(millis, nanos);
   }
 }
