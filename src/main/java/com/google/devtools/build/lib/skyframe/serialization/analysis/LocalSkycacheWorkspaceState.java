@@ -90,11 +90,27 @@ final class LocalSkycacheWorkspaceState {
           "OLDPWD",
           "SHLVL",
           "_",
+          "TERM",
+          "TERM_PROGRAM",
+          "TERM_PROGRAM_VERSION",
           "TERM_SESSION_ID",
+          "COLORTERM",
+          "LC_TERMINAL",
+          "LC_TERMINAL_VERSION",
+          "ITERM_SESSION_ID",
+          "ITERM_PROFILE",
+          "SSH_TTY",
+          "SSH_CONNECTION",
+          "SSH_CLIENT",
+          "TMUX",
+          "TMUX_PANE",
+          "WINDOWID",
           "P9K_TTY",
           "_P9K_TTY",
           "_P9K_SSH_TTY",
-          "TMPDIR");
+          "TMPDIR",
+          "BAZEL_REAL",
+          "CLAUDECODE");
 
   private static final ImmutableList<String> RELEVANT_HOST_ENV_VARS =
       ImmutableList.of("CC", "CXX", "DEVELOPER_DIR", "SDKROOT", "BAZEL_CXXOPTS", "BAZEL_LINKOPTS");
@@ -264,7 +280,13 @@ final class LocalSkycacheWorkspaceState {
       String k = e.getKey();
       if (EPHEMERAL_SHELL_VARS.contains(k)
           || k.startsWith("ANTIGRAVITY_")
-          || k.startsWith("REX_")) {
+          || k.startsWith("REX_")
+          || k.startsWith("MQ_")
+          || k.startsWith("BAZELISK_")
+          || k.startsWith("CODEX_")
+          || k.startsWith("CLAUDE_CODE_")
+          || k.startsWith("CURSOR_")
+          || k.startsWith("GROK_")) {
         continue;
       }
       stableRepoEnv.put(k, e.getValue());
