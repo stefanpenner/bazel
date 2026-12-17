@@ -187,12 +187,17 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
         long evalVersion =
             LocalSkycacheWorkspaceState.evaluatingVersionFromSnapshotDigest(snapshotDigest);
 
-        // Refresh chunks before upload deduplication check.
-        diskStore.refreshChunks();
+        String rdepsOut = options.getLocalSkycacheRdepsOut();
+        boolean rdepsOnly = rdepsOut != null && !rdepsOut.isEmpty();
+
+        // Refresh chunks before upload deduplication check (skipped in rdeps-only staging mode).
+        if (!rdepsOnly) {
+          diskStore.refreshChunks();
+        }
 
         int maxChunksMb = options.getLocalSkycacheMaxChunksMb();
         boolean gcEnabled =
-            maxChunksMb > 0 && !mode.isRetrievalEnabled() && !diskStore.hasBaseStore();
+            !rdepsOnly && maxChunksMb > 0 && !mode.isRetrievalEnabled() && !diskStore.hasBaseStore();
         if (gcEnabled) {
           diskStore.beginUploadKeyTracking();
         }
@@ -263,11 +268,17 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
                   if (gcEnabled) {
                     activeStoreForUpload.writeLiveKeysFile(manifestFileId);
                   }
+                  byte[] skr1Bytes = localMetadataStore.consumeStagedReverseIndex();
+                  if (skr1Bytes != null && localDir != null) {
+                    LocalSkycacheRdepsWriter.publishBaselineDir(
+                        localDir, manifestFileId, headCommit, configAndStarlarkHash, skr1Bytes);
+                  }
                 },
                 manifestFileId -> {
                   runPostPublishMaintenance(
                       activeStoreForUpload,
                       localMetadataStore,
+                      localDir,
                       manifestFileId,
                       gcEnabled,
                       maxChunksMb,
@@ -275,6 +286,8 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
                       options.getLocalSkycacheRetainBaselines(),
                       env.getReporter());
                 });
+        localMetadataStore.setReverseIndexFlagsHash(configAndStarlarkHash);
+        localMetadataStore.setReverseIndexOutputPath(rdepsOut);
         localMetadataStore.setCurrentUploadContext(uploadCtx);
 
         Root wsRoot = Root.fromPath(env.getDirectories().getWorkspace());
@@ -592,6 +605,28 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
       int compactThreshold,
       int retainBaselines,
       @Nullable EventHandler reporter) {
+    runPostPublishMaintenance(
+        store,
+        metaStore,
+        null,
+        manifestFileId,
+        gcEnabled,
+        maxChunksMb,
+        compactThreshold,
+        retainBaselines,
+        reporter);
+  }
+
+  static void runPostPublishMaintenance(
+      LocalDiskFingerprintValueStore store,
+      LocalSkycacheMetadataStore metaStore,
+      @Nullable java.nio.file.Path cacheRoot,
+      String manifestFileId,
+      boolean gcEnabled,
+      int maxChunksMb,
+      int compactThreshold,
+      int retainBaselines,
+      @Nullable EventHandler reporter) {
     if (store.hasBaseStore()) {
       return;
     }
@@ -618,6 +653,7 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
                         stats.manifestsPruned(),
                         stats.invDirsPruned())));
           }
+          pruneBaselineRdepsDirs(cacheRoot, metaStore);
           return;
         }
       }
@@ -637,12 +673,14 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
                       stats.manifestsPruned(),
                       stats.invDirsPruned())));
         }
+        pruneBaselineRdepsDirs(cacheRoot, metaStore);
         return;
       }
       if (gcEnabled) {
         // Bound retained manifests + v5/live/*.keys sidecars even on fully deduplicated uploads
         // that stay below chunk-GC and segment-count thresholds.
         store.pruneExcessManifestsAndLiveKeys(metaStore, effectiveRetain);
+        pruneBaselineRdepsDirs(cacheRoot, metaStore);
       }
     } catch (IOException compactErr) {
       if (reporter != null) {
@@ -653,6 +691,19 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
     } finally {
       store.clearUploadKeyTracking();
     }
+  }
+
+  private static void pruneBaselineRdepsDirs(
+      @Nullable java.nio.file.Path cacheRoot, LocalSkycacheMetadataStore metaStore)
+      throws IOException {
+    if (cacheRoot == null) {
+      return;
+    }
+    java.util.Set<String> keepIds = new java.util.HashSet<>();
+    for (BaselineRecord rec : metaStore.listBaselinesStrict()) {
+      keepIds.add(rec.manifestFileId());
+    }
+    LocalSkycacheRdepsWriter.pruneBaselinesExcept(cacheRoot, keepIds);
   }
 
   static final int MAX_BUILD_DEF_SUMMARY_CHARS = 256;

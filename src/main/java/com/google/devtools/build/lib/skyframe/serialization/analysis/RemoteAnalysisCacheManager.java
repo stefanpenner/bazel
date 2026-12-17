@@ -54,6 +54,16 @@ public class RemoteAnalysisCacheManager implements SkycacheCoordinator {
   private final SettablePlatformConfigurationProvider platformConfigurationProvider;
 
   private final RemoteAnalysisCachingServerState currentInvocationState;
+  private volatile boolean allowWarmUpload;
+
+  void setAllowWarmUpload(boolean allowWarmUpload) {
+    this.allowWarmUpload = allowWarmUpload;
+  }
+
+  @Override
+  public boolean allowWarmUpload() {
+    return allowWarmUpload;
+  }
 
   /**
    * Bundles the three Skycache dependency views for a build invocation:

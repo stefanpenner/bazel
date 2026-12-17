@@ -215,6 +215,50 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
   @Nullable private final Path forbiddenBase;
 
   @Nullable private volatile UploadContext currentUploadContext;
+  @Nullable private volatile byte[] stagedReverseIndex;
+  private volatile String reverseIndexFlagsHash = "";
+  private volatile String reverseIndexOutputPath = "";
+
+  void setReverseIndexFlagsHash(String flagsHash) {
+    this.reverseIndexFlagsHash = flagsHash != null ? flagsHash : "";
+  }
+
+  void setReverseIndexOutputPath(@Nullable String outputPath) {
+    this.reverseIndexOutputPath = outputPath != null ? outputPath : "";
+  }
+
+  @Override
+  public String getReverseIndexOutputPath() {
+    return reverseIndexOutputPath;
+  }
+
+  @Override
+  public boolean wantsReverseIndex() {
+    return !readOnly && currentUploadContext != null;
+  }
+
+  @Override
+  public String getReverseIndexBaselineSha() {
+    UploadContext ctx = currentUploadContext;
+    return ctx != null ? ctx.baseCommitSha() : "";
+  }
+
+  @Override
+  public String getReverseIndexFlagsHash() {
+    return reverseIndexFlagsHash;
+  }
+
+  @Override
+  public void stageReverseIndex(byte[] skr1Bytes) {
+    this.stagedReverseIndex = skr1Bytes;
+  }
+
+  @Nullable
+  byte[] consumeStagedReverseIndex() {
+    byte[] b = this.stagedReverseIndex;
+    this.stagedReverseIndex = null;
+    return b;
+  }
 
   LocalSkycacheMetadataStore(Path v2Root) throws IOException {
     this(v2Root, /* readOnly= */ false, /* expectedRoot= */ null, /* forbiddenBase= */ null);
@@ -282,6 +326,11 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
       Collection<String> targets,
       Collection<String> configFlags)
       throws IOException {
+    if (!reverseIndexOutputPath.isEmpty()) {
+      // Rdeps-only staging mode already wrote SKR1 directly to `reverseIndexOutputPath`; skip
+      // SKY5 manifest publication and chunk GC.
+      return true;
+    }
     if (readOnly || tmpDir == null) {
       throw new IOException("Cannot publish baseline manifest to read-only metadata store");
     }

@@ -62,6 +62,7 @@ import java.io.BufferedOutputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Collection;
 import java.util.Optional;
@@ -112,6 +113,37 @@ public final class FrontierSerializer {
       return Optional.empty();
     }
 
+    RemoteAnalysisMetadataWriter metadataWriter = writerDeps.getMetadataWriter();
+    String rdepsOut =
+        metadataWriter != null ? metadataWriter.getReverseIndexOutputPath() : "";
+    if (!rdepsOut.isEmpty()) {
+      var sw = Stopwatch.createStarted();
+      byte[] skr1 =
+          LocalSkycacheRdepsWriter.buildSkr1Bytes(
+              graph,
+              selectedKeys,
+              writerDeps.getFileOpNodes(),
+              metadataWriter.getReverseIndexBaselineSha(),
+              metadataWriter.getReverseIndexFlagsHash());
+      try {
+        LocalSkycacheRdepsWriter.writeAtomicFile(Path.of(rdepsOut), skr1);
+      } catch (IOException e) {
+        return Optional.of(
+            createFailureDetail(
+                "Failed writing rdeps-only SKR1 reverse index to "
+                    + rdepsOut
+                    + ": "
+                    + e.getMessage(),
+                Code.UPLOAD_FAILED));
+      }
+      reporter.handle(
+          Event.info(
+              String.format(
+                  "Skycache SKR1 reverse index staged (rdeps-only, %d bytes) to %s in %s",
+                  skr1.length, rdepsOut, sw)));
+      return Optional.empty();
+    }
+
     FingerprintValueService fingerprintValueService = writerDeps.getFingerprintValueService();
     if (fingerprintValueService == null) {
       return Optional.of(
@@ -131,6 +163,8 @@ public final class FrontierSerializer {
 
     boolean shouldDiscardMemory = !keepStateAfterBuild;
     if (shouldDiscardMemory) {
+      // Capture SKR1 reverse index BEFORE deleting rdeps or clearing SkyValues.
+      emitReverseIndexIfRequested(writerDeps, graph, selectedKeys, reporter);
       // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
       // INCREMENTALITY PITFALLS WARNING
       // !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
@@ -155,6 +189,10 @@ public final class FrontierSerializer {
                 String.format(
                     "%s rdeps deleted to reclaim memory, took %s", rdepsDeleted, stopwatch)));
       }
+    }
+
+    if (!shouldDiscardMemory) {
+      emitReverseIndexIfRequested(writerDeps, graph, selectedKeys, reporter);
     }
 
     stopwatch.reset().start();
@@ -219,6 +257,30 @@ public final class FrontierSerializer {
       return Optional.of(createFailureDetail(message, Code.SERIALIZED_FRONTIER_PROFILE_FAILED));
     }
     return Optional.empty();
+  }
+
+  private static void emitReverseIndexIfRequested(
+      SkycacheWriterDepsProvider writerDeps,
+      InMemoryGraph graph,
+      ImmutableSet<SkyKey> selectedKeys,
+      Reporter reporter)
+      throws InterruptedException {
+    RemoteAnalysisMetadataWriter metadataWriter = writerDeps.getMetadataWriter();
+    if (metadataWriter == null || !metadataWriter.wantsReverseIndex()) {
+      return;
+    }
+    var sw = Stopwatch.createStarted();
+    byte[] skr1 =
+        LocalSkycacheRdepsWriter.buildSkr1Bytes(
+            graph,
+            selectedKeys,
+            writerDeps.getFileOpNodes(),
+            metadataWriter.getReverseIndexBaselineSha(),
+            metadataWriter.getReverseIndexFlagsHash());
+    metadataWriter.stageReverseIndex(skr1);
+    reporter.handle(
+        Event.info(
+            String.format("Skycache SKR1 reverse index built (%d bytes) in %s", skr1.length, sw)));
   }
 
   /**

@@ -264,4 +264,15 @@ public abstract class RemoteAnalysisCachingOptions extends OptionsBase {
               + " reachable from the live upload (plus the previous upload when available) after"
               + " durably pruning older manifests under v5/gc.lock. Defaults to 0 (disabled).")
   public abstract int getLocalSkycacheMaxChunksMb();
+
+  @Option(
+      name = "experimental_local_skycache_rdeps_out",
+      defaultValue = "",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
+      help =
+          "If non-empty in upload mode, write the SKR1 reverse-dependency index atomically to this"
+              + " file path and skip SKY5 chunk serialization, manifest publication, and GC. Keeps"
+              + " Skyframe RAM warm for fast pre-push baseline staging.")
+  public abstract String getLocalSkycacheRdepsOut();
 }

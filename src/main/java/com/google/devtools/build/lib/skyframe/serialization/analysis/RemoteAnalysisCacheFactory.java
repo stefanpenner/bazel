@@ -278,6 +278,10 @@ public final class RemoteAnalysisCacheFactory {
             env.getOptions().getOptions(KeepGoingOption.class).getKeepGoing(),
             platformConfigurationProvider,
             currentInvocationState);
+    if (options.getLocalSkycacheRdepsOut() != null
+        && !options.getLocalSkycacheRdepsOut().isEmpty()) {
+      manager.setAllowWarmUpload(true);
+    }
 
     // Bail out if needed
 

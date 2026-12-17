@@ -27,6 +27,14 @@ import javax.annotation.Nullable;
 public interface SkycacheCoordinator {
   RemoteAnalysisCacheMode mode();
 
+  /**
+   * Returns true when upload mode only writes a standalone SKR1 reverse index from live Skyframe
+   * state and therefore does not require a cold analysis graph.
+   */
+  default boolean allowWarmUpload() {
+    return false;
+  }
+
   void queryMetadataAndMaybeBailout() throws InterruptedException;
 
   /**

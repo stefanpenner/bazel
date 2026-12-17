@@ -36,4 +36,30 @@ public interface RemoteAnalysisMetadataWriter {
   default boolean failBuildOnWriteFailure() {
     return false;
   }
+
+  /** Returns true if this writer should also receive an in-memory SKR1 reverse index on upload. */
+  default boolean wantsReverseIndex() {
+    return false;
+  }
+
+  /** Baseline git commit SHA embedded into the SKR1 header. */
+  default String getReverseIndexBaselineSha() {
+    return "";
+  }
+
+  /** Configuration/flags hash embedded into the SKR1 header. */
+  default String getReverseIndexFlagsHash() {
+    return "";
+  }
+
+  /** Stages the encoded SKR1 reverse-index bytes for atomic publication alongside the manifest. */
+  default void stageReverseIndex(byte[] skr1Bytes) {}
+
+  /**
+   * Optional direct output path for rdeps-only SKR1 staging. When non-empty, frontier upload writes
+   * SKR1 atomically to this path and skips SKY5 chunk serialization and manifest publication.
+   */
+  default String getReverseIndexOutputPath() {
+    return "";
+  }
 }

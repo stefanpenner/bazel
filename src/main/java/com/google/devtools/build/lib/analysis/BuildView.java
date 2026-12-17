@@ -281,7 +281,8 @@ public class BuildView {
       BuildOptions topLevelConfigurationTrimmedOfTestOptions;
       boolean shouldDiscardAnalysisCache;
       if (skyframeExecutor.getAndIncrementAnalysisCount() != 0
-          && skycacheCoordinator.mode().isSyncUpload()) {
+          && skycacheCoordinator.mode().isSyncUpload()
+          && !skycacheCoordinator.allowWarmUpload()) {
         throw new AbruptExitException(
             DetailedExitCode.of(
                 FailureDetail.newBuilder()

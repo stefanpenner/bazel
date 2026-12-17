@@ -167,8 +167,10 @@ java_library(
         ":file_op_node_map",
         ":invalidation_data_reference_or_future",
         ":leaf_id_assignment",
+        ":local_skycache_rdeps",
         ":missing_skyframe_entry_exception",
         ":remote_analysis_cache_mode",
+        ":remote_analysis_metadata_writer",
         ":skycache_writer_deps_provider",
         "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_data",
         "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_key",
@@ -857,6 +859,39 @@ java_library(
 )
 
 java_library(
+    name = "local_skycache_rdeps",
+    srcs = ["LocalSkycacheRdepsWriter.java"],
+    visibility = [
+        "//src/test/java/com/google/devtools/build/lib/skyframe/serialization/analysis:__pkg__",
+    ],
+    deps = [
+        ":file_op_node_map",
+        "//src/main/java/com/google/devtools/build/lib/actions",
+        "//src/main/java/com/google/devtools/build/lib/actions:action_lookup_key",
+        "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
+        "//src/main/java/com/google/devtools/build/lib/analysis:analysis_core",
+        "//src/main/java/com/google/devtools/build/lib/analysis:aspect_value",
+        "//src/main/java/com/google/devtools/build/lib/analysis:configured_target",
+        "//src/main/java/com/google/devtools/build/lib/analysis:file_provider",
+        "//src/main/java/com/google/devtools/build/lib/analysis:configured_target_value",
+        "//src/main/java/com/google/devtools/build/lib/cmdline",
+        "//src/main/java/com/google/devtools/build/lib/collect/nestedset",
+        "//src/main/java/com/google/devtools/build/lib/packages",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:aspect_key_creator",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:configured_target_key",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:filesystem_keys",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:package_value",
+        "//src/main/java/com/google/devtools/build/lib/skyframe:rule_configured_target_value",
+        "//src/main/java/com/google/devtools/build/lib/util:string_encoding",
+        "//src/main/java/com/google/devtools/build/lib/vfs",
+        "//src/main/java/com/google/devtools/build/skyframe",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//third_party/java/guava:collect",
+        "//third_party/java/jsr305_annotations",
+    ],
+)
+
+java_library(
     name = "local_skycache",
     srcs = [
         "LocalDiskFingerprintValueStore.java",
@@ -873,6 +908,7 @@ java_library(
     deps = [
         ":client_id",
         ":file_dependency_deserializer",
+        ":local_skycache_rdeps",
         ":lookup_result",
         ":options",
         ":remote_analysis_cache_client",

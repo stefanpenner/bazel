@@ -483,3 +483,19 @@ java_test(
         "//third_party/java/truth",
     ],
 )
+
+java_test(
+    name = "LocalSkycacheRdepsWriterTest",
+    srcs = ["LocalSkycacheRdepsWriterTest.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/concurrent/safeexecutor:safe_executor",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization/analysis:file_op_node_map",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization/analysis:local_skycache_rdeps",
+        "//src/main/java/com/google/devtools/build/skyframe",
+        "//src/main/java/com/google/devtools/build/skyframe:skyframe-objects",
+        "//src/test/java/com/google/devtools/build/lib/buildtool/util",
+        "//third_party/java/guava:collect",
+        "//third_party/java/junit",
+        "//third_party/java/truth",
+    ],
+)
