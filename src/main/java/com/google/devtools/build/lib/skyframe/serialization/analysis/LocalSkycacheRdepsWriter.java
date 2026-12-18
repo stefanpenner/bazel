@@ -26,6 +26,7 @@ import com.google.devtools.build.lib.analysis.configuredtargets.RuleConfiguredTa
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
+import com.google.devtools.build.lib.packages.AggregatingAttributeMapper;
 import com.google.devtools.build.lib.packages.BuildType;
 import com.google.devtools.build.lib.packages.NoSuchTargetException;
 import com.google.devtools.build.lib.packages.Package;
@@ -61,6 +62,7 @@ import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -93,8 +95,10 @@ import javax.annotation.Nullable;
  */
 final class LocalSkycacheRdepsWriter {
 
-  private static final byte[] SKR1_MAGIC = new byte[] {'S', 'K', 'R', '1'};
-  private static final int SKR1_VERSION = 1;
+  private static final byte[] TGR1_MAGIC = new byte[] {'T', 'G', 'R', '1'};
+  private static final int TGR1_VERSION = 1;
+  private static final Comparator<String> UTF8_ORDER =
+      (a, b) -> Arrays.compareUnsigned(a.getBytes(UTF_8), b.getBytes(UTF_8));
   private static final AtomicLong PUBLISH_SEQ = new AtomicLong(0);
 
   static final int FEAT_FILE_DEPS = 1 << 0;
@@ -102,6 +106,7 @@ final class LocalSkycacheRdepsWriter {
   static final int FEAT_DECLARED_OVERLAY = 1 << 2;
   static final int FEAT_INCLUDE_ROOTS = 1 << 3;
   static final int FEAT_TARGET_META = 1 << 4;
+  static final int FEAT_WORKSPACE_COMPLETE = 1 << 5;
 
   static final int TARGET_IS_TEST = 1 << 0;
   static final int TARGET_IS_MANUAL = 1 << 1;
@@ -109,6 +114,7 @@ final class LocalSkycacheRdepsWriter {
   static final int TARGET_IS_MQ_ALWAYS_VERIFY = 1 << 3;
   static final int TARGET_IS_MQ_IGNORE_AFFECTED = 1 << 4;
   static final int TARGET_IS_TEST_SUITE = 1 << 5;
+  static final int TARGET_DISCOVERS_INPUTS = 1 << 6;
 
   static final byte ART_IS_TREE = 1 << 0;
   static final byte ACT_DISCOVERS_INPUTS = 1 << 0;
@@ -150,7 +156,35 @@ final class LocalSkycacheRdepsWriter {
   }
 
   /**
-   * Builds a complete {@code SKR1} v1 binary byte array directly from the in-memory Skyframe graph
+   * Returns true iff {@code patterns} is a purely additive target pattern list that includes the
+   * full main-repo universe ({@code //...}, {@code //...:*}, or {@code //...:all}) with no negative
+   * exclusions.
+   */
+  static boolean isWorkspaceCompleteTargetPatterns(Collection<String> patterns) {
+    if (patterns == null || patterns.isEmpty()) {
+      return false;
+    }
+    boolean hasAll = false;
+    for (String raw : patterns) {
+      if (raw == null) {
+        return false;
+      }
+      String trimmed = raw.trim();
+      if (trimmed.isEmpty() || trimmed.startsWith("-")) {
+        return false;
+      }
+      if (trimmed.equals("//...")
+          || trimmed.equals("//...:*")
+          || trimmed.equals("//...:all")
+          || trimmed.equals("...")) {
+        hasAll = true;
+      }
+    }
+    return hasAll;
+  }
+
+  /**
+   * Builds a complete {@code SKR1} v2 binary byte array directly from the in-memory Skyframe graph
    * and {@link FileOpNodeMemoizingLookup} during {@code SKY5} upload.
    */
   static byte[] buildSkr1Bytes(
@@ -159,6 +193,23 @@ final class LocalSkycacheRdepsWriter {
       @Nullable FileOpNodeMemoizingLookup fileOpNodes,
       String baselineSha,
       String flagsHash)
+      throws InterruptedException {
+    return buildSkr1Bytes(
+        graph, selectedKeys, fileOpNodes, baselineSha, flagsHash, /* workspaceComplete= */ false);
+  }
+
+  /**
+   * Builds a complete {@code SKR1} v2 binary byte array directly from the in-memory Skyframe graph
+   * and {@link FileOpNodeMemoizingLookup} during {@code SKY5} upload, optionally certifying {@link
+   * #FEAT_WORKSPACE_COMPLETE}.
+   */
+  static byte[] buildSkr1Bytes(
+      InMemoryGraph graph,
+      ImmutableSet<SkyKey> selectedKeys,
+      @Nullable FileOpNodeMemoizingLookup fileOpNodes,
+      String baselineSha,
+      String flagsHash,
+      boolean workspaceComplete)
       throws InterruptedException {
     // 1. Collect ALL RuleConfiguredTargetValues (across all configs/transitions, e.g. wasm32/exec),
     //    AspectValues (so aspect-generated actions never break artifact chains), and external
@@ -252,31 +303,9 @@ final class LocalSkycacheRdepsWriter {
             }
             if (ruleClass.equals("test_suite")) {
               tflags |= TARGET_IS_TEST_SUITE;
-              RawAttributeMapper mapper = RawAttributeMapper.of(rule);
-              if (mapper.has("tests", BuildType.LABEL_LIST)) {
-                List<String> normMembers = new ArrayList<>();
-                if (!mapper.isConfigurable("tests")) {
-                  List<Label> memberLabels = mapper.get("tests", BuildType.LABEL_LIST);
-                  if (memberLabels != null) {
-                    for (Label ml : memberLabels) {
-                      if (ml.getRepository().isMain()) {
-                        normMembers.add(normalizeMainLabel(ml));
-                      }
-                    }
-                  }
-                } else {
-                  // Safely expand configurable `tests = select(...)` without throwing.
-                  mapper.visitLabels(
-                      "tests",
-                      ml -> {
-                        if (ml != null && ml.getRepository().isMain()) {
-                          normMembers.add(normalizeMainLabel(ml));
-                        }
-                      });
-                }
-                if (!normMembers.isEmpty()) {
-                  suiteDirectMembers.put(lbl, normMembers);
-                }
+              List<String> normMembers = extractSuiteDirectMembers(rule);
+              if (!normMembers.isEmpty()) {
+                suiteDirectMembers.put(lbl, normMembers);
               }
             }
             Set<String> rawTags = rule.getRuleTags();
@@ -315,7 +344,10 @@ final class LocalSkycacheRdepsWriter {
     // Bazel expands `test_suite` targets during target-pattern loading before analysis, so
     // `test_suite` rules often have no `ConfiguredTargetKey` in `selectedKeys` even though their
     // `PackageValue` is loaded in Skyframe. Scan loaded main-repo packages for `test_suite` rules
-    // so `--include-suite //rbe:verify_matrix` and nested suites are always indexed!
+    // AND exact package-level BUILD/.bzl load dependencies so downstream packages never falsely
+    // inherit upstream BUILD/.bzl/glob() invalidations!
+    Set<Integer> loadedPkgIds = new HashSet<>(pkgToId.size() * 2);
+    Map<String, TreeSet<Integer>> pkgDirectFileDeps = new HashMap<>();
     for (Map.Entry<String, Integer> pe : pkgToId.entrySet()) {
       String pkgName = pe.getKey();
       int pkgId = pe.getValue();
@@ -327,6 +359,22 @@ final class LocalSkycacheRdepsWriter {
         continue;
       }
       Package pkg = pv.getPackage();
+      loadedPkgIds.add(pkgId);
+      if (pkg.getFilename() != null) {
+        String buildRel =
+            StringEncoding.internalToUnicode(
+                pkg.getFilename().getRootRelativePath().getPathString());
+        if (!buildRel.isEmpty()) {
+          pkgDirectFileDeps.computeIfAbsent(buildRel, k -> new TreeSet<>()).add(pkgId);
+        }
+      }
+      for (Label bzl : pkg.getDeclarations().getOrComputeTransitivelyLoadedStarlarkFiles()) {
+        if (bzl.getRepository().isMain()) {
+          String bp = bzl.getPackageName();
+          String bzlRel = bp.isEmpty() ? bzl.getName() : bp + "/" + bzl.getName();
+          pkgDirectFileDeps.computeIfAbsent(bzlRel, k -> new TreeSet<>()).add(pkgId);
+        }
+      }
       for (Rule rule : pkg.getTargets(Rule.class)) {
         if (!rule.getRuleClass().equals("test_suite")) {
           continue;
@@ -354,32 +402,43 @@ final class LocalSkycacheRdepsWriter {
           targets.add(new TargetRecord(suiteLbl, pkgId, "test_suite", tflags, tags));
         }
         if (!suiteDirectMembers.containsKey(suiteLbl)) {
-          RawAttributeMapper mapper = RawAttributeMapper.of(rule);
-          if (mapper.has("tests", BuildType.LABEL_LIST)) {
-            List<String> normMembers = new ArrayList<>();
-            if (!mapper.isConfigurable("tests")) {
-              List<Label> memberLabels = mapper.get("tests", BuildType.LABEL_LIST);
-              if (memberLabels != null) {
-                for (Label ml : memberLabels) {
-                  if (ml.getRepository().isMain()) {
-                    normMembers.add(normalizeMainLabel(ml));
-                  }
-                }
-              }
-            } else {
-              mapper.visitLabels(
-                  "tests",
-                  ml -> {
-                    if (ml != null && ml.getRepository().isMain()) {
-                      normMembers.add(normalizeMainLabel(ml));
-                    }
-                  });
-            }
-            if (!normMembers.isEmpty()) {
-              suiteDirectMembers.put(suiteLbl, normMembers);
-            }
+          List<String> normMembers = extractSuiteDirectMembers(rule);
+          if (!normMembers.isEmpty()) {
+            suiteDirectMembers.put(suiteLbl, normMembers);
           }
         }
+      }
+    }
+    // Record rule-to-rule forwarding edges (`filegroup`, `alias`, etc.) from loaded packages.
+    // These ignore `InputFile`s (like `//crates/x:Cargo.toml`) so `filegroup` chains propagate
+    // without leaking cross-package `InputFile` FileOpNode noise onto `mq-barrier` targets!
+    Map<Integer, TreeSet<Integer>> candidateForwardingRdeps = new HashMap<>();
+    for (String pkgName : pkgToId.keySet()) {
+      InMemoryNodeEntry pkgEntry =
+          graph.getIfPresent(PackageIdentifier.createInMainRepo(pkgName));
+      if (pkgEntry == null
+          || !pkgEntry.isDone()
+          || !(pkgEntry.getValue() instanceof PackageValue pv)) {
+        continue;
+      }
+      for (Rule rule : pv.getPackage().getTargets(Rule.class)) {
+        Integer tid = labelToTargetId.get(normalizeMainLabel(rule.getLabel()));
+        if (tid == null) {
+          continue;
+        }
+        int consumerTid = tid;
+        AggregatingAttributeMapper.of(rule)
+            .visitAllLabels(
+                (attr, depLabel) -> {
+                  if (depLabel != null && depLabel.getRepository().isMain()) {
+                    Integer depTid = labelToTargetId.get(normalizeMainLabel(depLabel));
+                    if (depTid != null && depTid != consumerTid) {
+                      candidateForwardingRdeps
+                          .computeIfAbsent(depTid, k -> new TreeSet<>())
+                          .add(consumerTid);
+                    }
+                  }
+                });
       }
     }
     // Transitively expand test_suite membership and tag members with `skr1:suite=<suite>` so
@@ -471,32 +530,33 @@ final class LocalSkycacheRdepsWriter {
             actions,
             seenActions);
       }
-      // For zero-action rules (e.g. `filegroup` like `//:mq_barrier_inputs`) and `build_test`
-      // rules (whose trivial script action has empty inputs and relies on DefaultInfo.files),
-      // attach a virtual `FilesToBuild` action over FileProvider.getFilesToBuild().
-      if (!anyAction || targets.get(tid).ruleClass.contains("build_test")) {
-        for (RuleConfiguredTargetValue rctv : e.getValue()) {
-          FileProvider fp = rctv.getConfiguredTarget().getProvider(FileProvider.class);
-          if (fp != null && !fp.getFilesToBuild().isEmpty()) {
-            int dsId =
-                registerNestedSet(
-                    fp.getFilesToBuild(),
-                    nodeToDsId,
-                    pathToArtId,
-                    artPaths,
-                    artIsTree,
-                    artToDsAdj,
-                    dsToParentsAdj,
-                    dsToActionsAdj,
-                    declaredDsToActionsAdj);
-            if (dsId >= 0) {
-              ActionDedupeKey key =
-                  new ActionDedupeKey(tid, "FilesToBuild", false, false, new int[0], dsId, -1);
-              if (seenActions.add(key)) {
-                int actId = actions.size();
-                actions.add(new ActionRecord(tid, "FilesToBuild", false, false, new int[0]));
-                dsToActionsAdj.get(dsId).add(actId);
-              }
+      // P0-4: Check `FilesToBuild` per configured target independently of action count across
+      // other configurations/aspects, and always for `build_test` rules.
+      boolean isBuildTest = targets.get(tid).ruleClass.contains("build_test");
+      for (RuleConfiguredTargetValue rctv : e.getValue()) {
+        if (!rctv.getActions().isEmpty() && !isBuildTest) {
+          continue;
+        }
+        FileProvider fp = rctv.getConfiguredTarget().getProvider(FileProvider.class);
+        if (fp != null && !fp.getFilesToBuild().isEmpty()) {
+          int dsId =
+              registerNestedSet(
+                  fp.getFilesToBuild(),
+                  nodeToDsId,
+                  pathToArtId,
+                  artPaths,
+                  artIsTree,
+                  artToDsAdj,
+                  dsToParentsAdj,
+                  dsToActionsAdj,
+                  declaredDsToActionsAdj);
+          if (dsId >= 0) {
+            ActionDedupeKey key =
+                new ActionDedupeKey(tid, "FilesToBuild", false, false, new int[0], dsId, -1);
+            if (seenActions.add(key)) {
+              int actId = actions.size();
+              actions.add(new ActionRecord(tid, "FilesToBuild", false, false, new int[0]));
+              dsToActionsAdj.get(dsId).add(actId);
             }
           }
         }
@@ -612,9 +672,25 @@ final class LocalSkycacheRdepsWriter {
           TreeSet<Integer> hitPkgs = fileDepPkgs.computeIfAbsent(e.getKey(), k -> new TreeSet<>());
           TreeSet<Integer> hitTgtSet =
               fileDepTargets.computeIfAbsent(e.getKey(), k -> new TreeSet<>());
-          for (int tid : hitTids) {
-            hitPkgs.add(targets.get(tid).pkgId);
-            hitTgtSet.add(tid);
+          TreeSet<Integer> directPkgs = pkgDirectFileDeps.get(e.getKey());
+          if (directPkgs != null) {
+            hitPkgs.addAll(directPkgs);
+          }
+          boolean exactBuildPkg = false;
+          if (isBuildFile(e.getKey())) {
+            Integer ownerPid = pkgToId.get(parentDir(e.getKey()));
+            if (ownerPid != null) {
+              hitPkgs.add(ownerPid);
+              exactBuildPkg = loadedPkgIds.contains(ownerPid);
+            }
+          }
+          if (!exactBuildPkg) {
+            for (int tid : hitTids) {
+              hitTgtSet.add(tid);
+              if (!loadedPkgIds.contains(targets.get(tid).pkgId)) {
+                hitPkgs.add(targets.get(tid).pkgId);
+              }
+            }
           }
         }
       }
@@ -628,9 +704,16 @@ final class LocalSkycacheRdepsWriter {
               listingDirPkgs.computeIfAbsent(e.getKey(), k -> new TreeSet<>());
           TreeSet<Integer> hitTgtSet =
               listingDirTargets.computeIfAbsent(e.getKey(), k -> new TreeSet<>());
-          for (int tid : hitTids) {
-            hitPkgs.add(targets.get(tid).pkgId);
-            hitTgtSet.add(tid);
+          // Bazel `glob()` never crosses subpackage boundaries: only the owning package of `dir`
+          // evaluates `glob()` on `dir`. When `ownerPid` is loaded, rule-forwarding edges in
+          // `target_rdeps` propagate `filegroup`/rule consumers without leaking `InputFile`-only
+          // cross-package FileOpNode hits (e.g. `//crates/x:Cargo.toml` -> `//:mq_barrier_inputs`).
+          int ownerPid = findOwnerPkgId(stripTrailingSlashes(e.getKey()), pkgToId);
+          if (ownerPid >= 0) {
+            hitPkgs.add(ownerPid);
+          }
+          if (ownerPid < 0 || !loadedPkgIds.contains(ownerPid)) {
+            hitTgtSet.addAll(hitTids);
           }
         }
       }
@@ -677,24 +760,8 @@ final class LocalSkycacheRdepsWriter {
       }
     }
 
-    TreeMap<String, TreeSet<Integer>> extRepoTargets = new TreeMap<>();
-    for (Map.Entry<String, List<Integer>> e : extRepoArtSeeds.entrySet()) {
-      TreeSet<Integer> hitTids =
-          bfsTargets(
-              e.getValue(),
-              artToDsAdj,
-              dsToParentsAdj,
-              dsToActionsAdj,
-              declaredDsToActionsAdj,
-              actions);
-      if (!hitTids.isEmpty()) {
-        extRepoTargets.computeIfAbsent(e.getKey(), k -> new TreeSet<>()).addAll(hitTids);
-      }
-    }
-    for (Map.Entry<String, TreeSet<Integer>> e : extRepoFileOpTargets.entrySet()) {
-      extRepoTargets.computeIfAbsent(e.getKey(), k -> new TreeSet<>()).addAll(e.getValue());
-    }
-
+    // S6: Keep ONLY direct external artifact seeds (not full transitive BFS!) + analysis-level
+    // external FileOp targets; `encodeTgr1` contracts them directly to first-retained main targets.
     TreeMap<String, TreeSet<Integer>> includeRootTargets = new TreeMap<>();
     for (Map.Entry<String, List<Integer>> e : incRootArtSeeds.entrySet()) {
       Set<Integer> hitActs =
@@ -716,13 +783,6 @@ final class LocalSkycacheRdepsWriter {
       }
     }
 
-    // 5. Losslessly compact non-output `external/` leaf artifacts and clear `bazel-out/` path
-    //    strings (matching Rust `compact_external_leaves_and_derived_paths`): Layer 4
-    //    `extRepoTargets` and `includeRootTargets` are already materialized above, and non-output
-    //    `external/` leaves have in-degree 0 and can never be seeded by a main-repo Git diff.
-    CompactedArtifacts compacted =
-        compactExternalLeavesAndDerivedPaths(artPaths, artIsTree, artToDsAdj, actions);
-
     int featureFlags = FEAT_TARGET_META | FEAT_INCLUDE_ROOTS;
     if (fileOpNodes != null && fileOpsComplete) {
       featureFlags |= FEAT_FILE_DEPS;
@@ -735,28 +795,64 @@ final class LocalSkycacheRdepsWriter {
     if (declaredDsToActionsAdj.stream().anyMatch(l -> !l.isEmpty())) {
       featureFlags |= FEAT_DECLARED_OVERLAY;
     }
+    if (workspaceComplete) {
+      featureFlags |= FEAT_WORKSPACE_COMPLETE;
+    }
 
-    return encodeSkr1(
+    return encodeTgr1(
         featureFlags,
         Instant.now().getEpochSecond(),
         baselineSha,
         flagsHash,
         packages,
         targets,
-        compacted.artPaths,
-        compacted.artIsTree,
+        suiteDirectMembers,
+        candidateForwardingRdeps,
+        artPaths,
+        artIsTree,
         depSetCount,
-        compacted.artToDsAdj,
+        artToDsAdj,
         dsToParentsAdj,
         dsToActionsAdj,
         declaredDsToActionsAdj,
-        compacted.actions,
+        actions,
         fileDepPkgs,
         fileDepTargets,
         listingDirPkgs,
         listingDirTargets,
-        extRepoTargets,
+        extRepoArtSeeds,
+        extRepoFileOpTargets,
         includeRootTargets);
+  }
+
+  /** P0-7: Extracts both explicit `tests` and implicit `$implicit_tests` suite members. */
+  private static List<String> extractSuiteDirectMembers(Rule rule) {
+    RawAttributeMapper mapper = RawAttributeMapper.of(rule);
+    TreeSet<String> normMembers = new TreeSet<>(UTF8_ORDER);
+    for (String attr : new String[] {"tests", "$implicit_tests"}) {
+      if (!mapper.has(attr, BuildType.LABEL_LIST)) {
+        continue;
+      }
+      if (!mapper.isConfigurable(attr)) {
+        List<Label> memberLabels = mapper.get(attr, BuildType.LABEL_LIST);
+        if (memberLabels != null) {
+          for (Label ml : memberLabels) {
+            if (ml != null && ml.getRepository().isMain()) {
+              normMembers.add(normalizeMainLabel(ml));
+            }
+          }
+        }
+      } else {
+        mapper.visitLabels(
+            attr,
+            ml -> {
+              if (ml != null && ml.getRepository().isMain()) {
+                normMembers.add(normalizeMainLabel(ml));
+              }
+            });
+      }
+    }
+    return new ArrayList<>(normMembers);
   }
 
   /**
@@ -797,7 +893,7 @@ final class LocalSkycacheRdepsWriter {
     String manifestJson =
         String.format(
             "{\n"
-                + "  \"format\": \"SKR1\",\n"
+                + "  \"format\": \"TGR1\",\n"
                 + "  \"version\": %d,\n"
                 + "  \"manifest_id\": \"%s\",\n"
                 + "  \"baseline_sha\": \"%s\",\n"
@@ -805,7 +901,7 @@ final class LocalSkycacheRdepsWriter {
                 + "  \"rdeps_file\": \"rdeps.skr1\",\n"
                 + "  \"rdeps_bytes\": %d\n"
                 + "}\n",
-            SKR1_VERSION,
+            TGR1_VERSION,
             escapeJson(dirId),
             escapeJson(baselineSha),
             escapeJson(flagsHash),
@@ -1168,6 +1264,23 @@ final class LocalSkycacheRdepsWriter {
       if (schedDs >= 0) {
         declaredDsToActionsAdj.get(schedDs).add(actId);
       }
+      // P0-2: Also capture `allowedDerivedInputs` (e.g. C++ additionalPrunableHeaders/modules).
+      if (act instanceof com.google.devtools.build.lib.actions.Action a) {
+        int derivedDs =
+            registerNestedSet(
+                a.getAllowedDerivedInputs(),
+                nodeToDsId,
+                pathToArtId,
+                artPaths,
+                artIsTree,
+                artToDsAdj,
+                dsToParentsAdj,
+                dsToActionsAdj,
+                declaredDsToActionsAdj);
+        if (derivedDs >= 0 && derivedDs != activeDs) {
+          declaredDsToActionsAdj.get(derivedDs).add(actId);
+        }
+      }
     }
   }
 
@@ -1348,30 +1461,21 @@ final class LocalSkycacheRdepsWriter {
     return seenAct;
   }
 
-  private static TreeSet<Integer> bfsTargets(
-      List<Integer> seedArts,
-      List<List<Integer>> artToDs,
-      List<List<Integer>> dsToParents,
-      List<List<Integer>> dsToActions,
-      List<List<Integer>> declaredDsToActions,
-      List<ActionRecord> actions) {
-    Set<Integer> hitActs =
-        bfsActions(seedArts, artToDs, dsToParents, dsToActions, declaredDsToActions, actions);
-    TreeSet<Integer> tids = new TreeSet<>();
-    for (int aid : hitActs) {
-      tids.add(actions.get(aid).targetId);
-    }
-    return tids;
-  }
-
-  /** Encodes the exact SKR1 v1 binary payload (matches `bazel-delta/src/skr1.rs`). */
-  static byte[] encodeSkr1(
+  /**
+   * Collapses the inverted action/DepSetOfFiles graph into the compact {@code TGR1} v1
+   * target-only reverse graph (~50x smaller on disk, matches {@code bazel-delta/src/tgr1.rs}
+   * byte-for-byte with unsigned UTF-8 key ordering, P0-1 {@code pruned_rdeps}, P0-3 full external
+   * contraction, and S4 direct {@code suite_members} CSR).
+   */
+  static byte[] encodeTgr1(
       int featureFlags,
       long createdAtSecs,
       String baselineSha,
       String flagsHash,
-      List<String> packages,
-      List<TargetRecord> targets,
+      List<String> oldPackages,
+      List<TargetRecord> oldTargets,
+      Map<String, List<String>> suiteDirectMembers,
+      Map<Integer, TreeSet<Integer>> candidateForwardingRdeps,
       List<String> artPaths,
       List<Boolean> artIsTree,
       int depSetCount,
@@ -1384,8 +1488,505 @@ final class LocalSkycacheRdepsWriter {
       TreeMap<String, TreeSet<Integer>> fileDepTargets,
       TreeMap<String, TreeSet<Integer>> listingDirPkgs,
       TreeMap<String, TreeSet<Integer>> listingDirTargets,
-      TreeMap<String, TreeSet<Integer>> extRepoTargets,
+      TreeMap<String, List<Integer>> extRepoArtSeeds,
+      TreeMap<String, TreeSet<Integer>> extRepoFileOpTargets,
       TreeMap<String, TreeSet<Integer>> includeRootTargets) {
+    int numOld = oldTargets.size();
+
+    // 1. UTF-8 strictly sorted packages (P0-16).
+    TreeSet<String> pkgSet = new TreeSet<>(UTF8_ORDER);
+    pkgSet.addAll(oldPackages);
+    if (pkgSet.isEmpty() && numOld > 0) {
+      pkgSet.add("");
+    }
+    List<String> packages = new ArrayList<>(pkgSet);
+    Map<String, Integer> pkgToNew = new HashMap<>(packages.size() * 2);
+    for (int i = 0; i < packages.size(); i++) {
+      pkgToNew.put(packages.get(i), i);
+    }
+    int[] oldPkgToNew = new int[oldPackages.size()];
+    for (int i = 0; i < oldPackages.size(); i++) {
+      oldPkgToNew[i] = pkgToNew.getOrDefault(oldPackages.get(i), 0);
+    }
+
+    // 2. Retain main-repo targets (`//...`) and strip synthetic `skr1:suite=` tags (S4).
+    int[] oldToNew = new int[numOld];
+    Arrays.fill(oldToNew, -1);
+    List<TargetRecord> targets = new ArrayList<>(numOld);
+    Map<String, Integer> lblToNew = new HashMap<>(numOld * 2);
+    for (int i = 0; i < numOld; i++) {
+      TargetRecord t = oldTargets.get(i);
+      if (!t.label.startsWith("//")) {
+        continue;
+      }
+      int nid = targets.size();
+      oldToNew[i] = nid;
+      lblToNew.put(t.label, nid);
+      int newPkg = (t.pkgId >= 0 && t.pkgId < oldPkgToNew.length) ? oldPkgToNew[t.pkgId] : 0;
+      List<String> cleanTags = new ArrayList<>();
+      for (String tag : t.tags) {
+        if (!tag.startsWith("skr1:suite=")) {
+          cleanTags.add(tag);
+        }
+      }
+      int flags = t.flags & 0x3F;
+      if (t.ruleClass.equals("test_suite")) {
+        flags |= TARGET_IS_TEST_SUITE;
+      }
+      targets.add(new TargetRecord(t.label, newPkg, t.ruleClass, flags, cleanTags));
+    }
+    int numNew = targets.size();
+
+    for (ActionRecord act : actions) {
+      if (act.discoversInputs && act.targetId >= 0 && act.targetId < numOld) {
+        int nid = oldToNew[act.targetId];
+        if (nid >= 0) {
+          targets.get(nid).flags |= TARGET_DISCOVERS_INPUTS;
+        }
+      }
+    }
+
+    // 3. Direct `suite_members` CSR (S4 + P0-7).
+    List<List<Integer>> suiteAdj = new ArrayList<>(numNew);
+    for (int i = 0; i < numNew; i++) {
+      suiteAdj.add(new ArrayList<>());
+    }
+    for (Map.Entry<String, List<String>> se : suiteDirectMembers.entrySet()) {
+      Integer suiteId = lblToNew.get(se.getKey());
+      if (suiteId == null) {
+        continue;
+      }
+      TreeSet<Integer> mems = new TreeSet<>();
+      for (String mLbl : se.getValue()) {
+        Integer mid = lblToNew.get(mLbl);
+        if (mid != null && !mid.equals(suiteId)) {
+          mems.add(mid);
+        }
+      }
+      suiteAdj.set(suiteId, new ArrayList<>(mems));
+    }
+
+    // 4. Top-down DepSetOfFiles propagation -> old target IDs (active & pruned).
+    List<TreeSet<Integer>> dsActive = new ArrayList<>(depSetCount);
+    List<TreeSet<Integer>> dsPruned = new ArrayList<>(depSetCount);
+    List<List<Integer>> dsChildren = new ArrayList<>(depSetCount);
+    int[] dsInDeg = new int[depSetCount];
+    for (int i = 0; i < depSetCount; i++) {
+      dsActive.add(new TreeSet<>());
+      dsPruned.add(new TreeSet<>());
+      dsChildren.add(new ArrayList<>());
+    }
+    for (int child = 0; child < depSetCount; child++) {
+      for (int parent : dsToParents.get(child)) {
+        if (parent >= 0 && parent < depSetCount) {
+          dsChildren.get(parent).add(child);
+          dsInDeg[child]++;
+        }
+      }
+      for (int aid : dsToActions.get(child)) {
+        if (aid >= 0 && aid < actions.size()) {
+          dsActive.get(child).add(actions.get(aid).targetId);
+        }
+      }
+      for (int aid : declaredDsToActions.get(child)) {
+        if (aid >= 0 && aid < actions.size()) {
+          dsPruned.get(child).add(actions.get(aid).targetId);
+        }
+      }
+    }
+    ArrayDeque<Integer> dsQ = new ArrayDeque<>();
+    for (int i = 0; i < depSetCount; i++) {
+      if (dsInDeg[i] == 0) {
+        dsQ.add(i);
+      }
+    }
+    while (!dsQ.isEmpty()) {
+      int parent = dsQ.poll();
+      TreeSet<Integer> pa = dsActive.get(parent);
+      TreeSet<Integer> pp = dsPruned.get(parent);
+      for (int child : dsChildren.get(parent)) {
+        if (!pa.isEmpty()) {
+          dsActive.get(child).addAll(pa);
+        }
+        if (!pp.isEmpty()) {
+          dsPruned.get(child).addAll(pp);
+        }
+        if (--dsInDeg[child] == 0) {
+          dsQ.add(child);
+        }
+      }
+    }
+
+    // 5. Build old-target edges + leaf file/tree maps.
+    int nArt = artPaths.size();
+    List<TreeSet<Integer>> artProducers = new ArrayList<>(nArt);
+    for (int i = 0; i < nArt; i++) {
+      artProducers.add(new TreeSet<>());
+    }
+    for (ActionRecord act : actions) {
+      for (int outArt : act.outputs) {
+        if (outArt >= 0 && outArt < nArt) {
+          artProducers.get(outArt).add(act.targetId);
+        }
+      }
+    }
+
+    List<TreeSet<Integer>> oldActiveRdeps = new ArrayList<>(numOld);
+    List<TreeSet<Integer>> oldPrunedRdeps = new ArrayList<>(numOld);
+    for (int i = 0; i < numOld; i++) {
+      oldActiveRdeps.add(new TreeSet<>());
+      oldPrunedRdeps.add(new TreeSet<>());
+    }
+    // Bridge actionless forwarding rules (`filegroup`, `alias`, etc.) into `oldActiveRdeps` so
+    // `glob()`-backed filegroups propagate to downstream consumers without InputFile FileOp leaks.
+    boolean[] hasActions = new boolean[numOld];
+    for (ActionRecord act : actions) {
+      if (act.targetId >= 0 && act.targetId < numOld) {
+        hasActions[act.targetId] = true;
+      }
+    }
+    for (Map.Entry<Integer, TreeSet<Integer>> fe : candidateForwardingRdeps.entrySet()) {
+      int depTid = fe.getKey();
+      if (depTid >= 0 && depTid < numOld) {
+        String rc = oldTargets.get(depTid).ruleClass;
+        if (!hasActions[depTid] || rc.equals("filegroup") || rc.equals("alias")) {
+          oldActiveRdeps.get(depTid).addAll(fe.getValue());
+        }
+      }
+    }
+    TreeMap<String, TreeSet<Integer>> rawFileActive = new TreeMap<>(UTF8_ORDER);
+    TreeMap<String, TreeSet<Integer>> rawFilePruned = new TreeMap<>(UTF8_ORDER);
+    TreeMap<String, TreeSet<Integer>> rawTreeActive = new TreeMap<>(UTF8_ORDER);
+
+    for (int artId = 0; artId < nArt; artId++) {
+      TreeSet<Integer> actCons = new TreeSet<>();
+      TreeSet<Integer> pruCons = new TreeSet<>();
+      for (int ds : artToDs.get(artId)) {
+        if (ds >= 0 && ds < depSetCount) {
+          actCons.addAll(dsActive.get(ds));
+          pruCons.addAll(dsPruned.get(ds));
+        }
+      }
+      TreeSet<Integer> prods = artProducers.get(artId);
+      if (!prods.isEmpty()) {
+        for (int prod : prods) {
+          for (int cons : actCons) {
+            if (cons != prod) {
+              oldActiveRdeps.get(prod).add(cons);
+            }
+          }
+          for (int cons : pruCons) {
+            if (cons != prod && !actCons.contains(cons)) {
+              oldPrunedRdeps.get(prod).add(cons);
+            }
+          }
+        }
+      }
+      String path = artPaths.get(artId);
+      // Skip `bazel-out/` derived paths and `external/` paths (extRepos are indexed in Layer 4,
+      // and derived outputs are already linked via `oldActiveRdeps` / `oldPrunedRdeps`).
+      if (!path.isEmpty() && !path.startsWith("bazel-out/") && externalRepoFromExecPath(path) == null) {
+        if (artIsTree.get(artId)) {
+          String norm = stripTrailingSlashes(path);
+          if (!actCons.isEmpty()) {
+            rawTreeActive.computeIfAbsent(norm, k -> new TreeSet<>()).addAll(actCons);
+          }
+        } else {
+          if (!actCons.isEmpty()) {
+            rawFileActive.computeIfAbsent(path, k -> new TreeSet<>()).addAll(actCons);
+          }
+          if (!pruCons.isEmpty()) {
+            for (int c : pruCons) {
+              if (!actCons.contains(c)) {
+                rawFilePruned.computeIfAbsent(path, k -> new TreeSet<>()).add(c);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 6. P0-3: Memoized contraction of eliminated non-main targets to first retained main targets.
+    Map<Integer, int[]> memoActive = new HashMap<>();
+    Map<Integer, int[]> memoPruned = new HashMap<>();
+    java.util.function.IntFunction<int[]> contractActive =
+        oldTid ->
+            memoActive.computeIfAbsent(
+                oldTid,
+                k -> {
+                  if (k >= 0 && k < numOld && oldToNew[k] >= 0) {
+                    return new int[] {oldToNew[k]};
+                  }
+                  TreeSet<Integer> ret = new TreeSet<>();
+                  Set<Integer> seen = new HashSet<>();
+                  ArrayDeque<Integer> q = new ArrayDeque<>();
+                  seen.add(k);
+                  q.add(k);
+                  while (!q.isEmpty()) {
+                    int u = q.poll();
+                    if (u < 0 || u >= numOld) {
+                      continue;
+                    }
+                    for (int v : oldActiveRdeps.get(u)) {
+                      if (v >= 0 && v < numOld && oldToNew[v] >= 0) {
+                        ret.add(oldToNew[v]);
+                      } else if (seen.add(v)) {
+                        q.add(v);
+                      }
+                    }
+                  }
+                  return ret.stream().mapToInt(Integer::intValue).toArray();
+                });
+    java.util.function.IntFunction<int[]> contractPruned =
+        oldTid ->
+            memoPruned.computeIfAbsent(
+                oldTid,
+                k -> {
+                  if (k >= 0 && k < numOld && oldToNew[k] >= 0) {
+                    return new int[0];
+                  }
+                  Set<Integer> activeSet = new HashSet<>();
+                  for (int x : contractActive.apply(k)) {
+                    activeSet.add(x);
+                  }
+                  TreeSet<Integer> ret = new TreeSet<>();
+                  Set<Integer> seen = new HashSet<>();
+                  ArrayDeque<Integer> q = new ArrayDeque<>();
+                  seen.add(k);
+                  q.add(k);
+                  while (!q.isEmpty()) {
+                    int u = q.poll();
+                    if (u < 0 || u >= numOld) {
+                      continue;
+                    }
+                    for (int v : oldActiveRdeps.get(u)) {
+                      if (v >= 0 && v < numOld && oldToNew[v] >= 0) {
+                        if (!activeSet.contains(oldToNew[v])) {
+                          ret.add(oldToNew[v]);
+                        }
+                      } else if (seen.add(v)) {
+                        q.add(v);
+                      }
+                    }
+                    for (int v : oldPrunedRdeps.get(u)) {
+                      if (v >= 0 && v < numOld && oldToNew[v] >= 0) {
+                        if (!activeSet.contains(oldToNew[v])) {
+                          ret.add(oldToNew[v]);
+                        }
+                      } else if (seen.add(v)) {
+                        q.add(v);
+                      }
+                    }
+                  }
+                  return ret.stream().mapToInt(Integer::intValue).toArray();
+                });
+
+    List<TreeSet<Integer>> targetRdepsSets = new ArrayList<>(numNew);
+    List<TreeSet<Integer>> prunedRdepsSets = new ArrayList<>(numNew);
+    for (int i = 0; i < numNew; i++) {
+      targetRdepsSets.add(new TreeSet<>());
+      prunedRdepsSets.add(new TreeSet<>());
+    }
+    for (int oldU = 0; oldU < numOld; oldU++) {
+      int newU = oldToNew[oldU];
+      if (newU < 0) {
+        continue;
+      }
+      for (int oldV : oldActiveRdeps.get(oldU)) {
+        for (int r : contractActive.apply(oldV)) {
+          if (r != newU) {
+            targetRdepsSets.get(newU).add(r);
+          }
+        }
+        for (int r : contractPruned.apply(oldV)) {
+          if (r != newU) {
+            prunedRdepsSets.get(newU).add(r);
+          }
+        }
+      }
+      for (int oldV : oldPrunedRdeps.get(oldU)) {
+        for (int r : contractActive.apply(oldV)) {
+          if (r != newU) {
+            prunedRdepsSets.get(newU).add(r);
+          }
+        }
+        for (int r : contractPruned.apply(oldV)) {
+          if (r != newU) {
+            prunedRdepsSets.get(newU).add(r);
+          }
+        }
+      }
+    }
+    List<List<Integer>> targetRdepsAdj = new ArrayList<>(numNew);
+    List<List<Integer>> prunedRdepsAdj = new ArrayList<>(numNew);
+    for (int i = 0; i < numNew; i++) {
+      TreeSet<Integer> a = targetRdepsSets.get(i);
+      TreeSet<Integer> p = prunedRdepsSets.get(i);
+      p.removeAll(a);
+      targetRdepsAdj.add(new ArrayList<>(a));
+      prunedRdepsAdj.add(new ArrayList<>(p));
+    }
+
+    // 7. Contract leaf seed maps with UTF8_ORDER.
+    TreeMap<String, TreeSet<Integer>> filesMap = new TreeMap<>(UTF8_ORDER);
+    TreeMap<String, TreeSet<Integer>> prunedFilesMap = new TreeMap<>(UTF8_ORDER);
+    for (Map.Entry<String, TreeSet<Integer>> e : rawFileActive.entrySet()) {
+      for (int ot : e.getValue()) {
+        for (int r : contractActive.apply(ot)) {
+          filesMap.computeIfAbsent(e.getKey(), k -> new TreeSet<>()).add(r);
+        }
+        for (int r : contractPruned.apply(ot)) {
+          prunedFilesMap.computeIfAbsent(e.getKey(), k -> new TreeSet<>()).add(r);
+        }
+      }
+    }
+    for (Map.Entry<String, TreeSet<Integer>> e : rawFilePruned.entrySet()) {
+      for (int ot : e.getValue()) {
+        for (int r : contractActive.apply(ot)) {
+          prunedFilesMap.computeIfAbsent(e.getKey(), k -> new TreeSet<>()).add(r);
+        }
+        for (int r : contractPruned.apply(ot)) {
+          prunedFilesMap.computeIfAbsent(e.getKey(), k -> new TreeSet<>()).add(r);
+        }
+      }
+    }
+    prunedFilesMap
+        .entrySet()
+        .removeIf(
+            e -> {
+              TreeSet<Integer> active = filesMap.get(e.getKey());
+              if (active != null) {
+                e.getValue().removeAll(active);
+              }
+              return e.getValue().isEmpty();
+            });
+
+    List<List<Integer>> pkgTargetsNew = new ArrayList<>(packages.size());
+    for (int i = 0; i < packages.size(); i++) {
+      pkgTargetsNew.add(new ArrayList<>());
+    }
+    for (int i = 0; i < numNew; i++) {
+      pkgTargetsNew.get(targets.get(i).pkgId).add(i);
+    }
+    int[] rdepsInDeg = new int[numNew];
+    for (int i = 0; i < numNew; i++) {
+      for (int v : targetRdepsAdj.get(i)) {
+        rdepsInDeg[v]++;
+      }
+    }
+
+    TreeMap<String, TreeSet<Integer>> fdPkgsNew = new TreeMap<>(UTF8_ORDER);
+    TreeMap<String, TreeSet<Integer>> fdTgtsNew = new TreeMap<>(UTF8_ORDER);
+    for (Map.Entry<String, TreeSet<Integer>> e : fileDepPkgs.entrySet()) {
+      TreeSet<Integer> np = fdPkgsNew.computeIfAbsent(e.getKey(), k -> new TreeSet<>());
+      for (int op : e.getValue()) {
+        if (op >= 0 && op < oldPkgToNew.length) {
+          np.add(oldPkgToNew[op]);
+        }
+      }
+      TreeSet<Integer> nt = new TreeSet<>();
+      for (int ot : fileDepTargets.getOrDefault(e.getKey(), new TreeSet<>())) {
+        for (int r : contractActive.apply(ot)) {
+          nt.add(r);
+        }
+      }
+      fdTgtsNew.put(
+          e.getKey(),
+          reduceSeedSet(nt, np, pkgTargetsNew, targetRdepsAdj, rdepsInDeg, numNew));
+    }
+
+    TreeMap<String, TreeSet<Integer>> dirListPkgs = new TreeMap<>(UTF8_ORDER);
+    TreeMap<String, TreeSet<Integer>> dirListTgts = new TreeMap<>(UTF8_ORDER);
+    TreeMap<String, TreeSet<Integer>> dirIncTgts = new TreeMap<>(UTF8_ORDER);
+    TreeMap<String, TreeSet<Integer>> dirTreeTgts = new TreeMap<>(UTF8_ORDER);
+    TreeSet<String> allDirs = new TreeSet<>(UTF8_ORDER);
+    for (Map.Entry<String, TreeSet<Integer>> e : listingDirPkgs.entrySet()) {
+      String norm = stripTrailingSlashes(e.getKey());
+      allDirs.add(norm);
+      TreeSet<Integer> np = dirListPkgs.computeIfAbsent(norm, k -> new TreeSet<>());
+      for (int op : e.getValue()) {
+        if (op >= 0 && op < oldPkgToNew.length) {
+          np.add(oldPkgToNew[op]);
+        }
+      }
+      TreeSet<Integer> nt = dirListTgts.computeIfAbsent(norm, k -> new TreeSet<>());
+      for (int ot : listingDirTargets.getOrDefault(e.getKey(), new TreeSet<>())) {
+        for (int r : contractActive.apply(ot)) {
+          nt.add(r);
+        }
+      }
+    }
+    for (Map.Entry<String, TreeSet<Integer>> e : dirListTgts.entrySet()) {
+      Set<Integer> np = dirListPkgs.getOrDefault(e.getKey(), new TreeSet<>());
+      e.setValue(
+          reduceSeedSet(e.getValue(), np, pkgTargetsNew, targetRdepsAdj, rdepsInDeg, numNew));
+    }
+    for (Map.Entry<String, TreeSet<Integer>> e : includeRootTargets.entrySet()) {
+      String norm = stripTrailingSlashes(e.getKey());
+      allDirs.add(norm);
+      TreeSet<Integer> nt = dirIncTgts.computeIfAbsent(norm, k -> new TreeSet<>());
+      for (int ot : e.getValue()) {
+        for (int r : contractActive.apply(ot)) {
+          nt.add(r);
+        }
+      }
+    }
+    for (Map.Entry<String, TreeSet<Integer>> e : rawTreeActive.entrySet()) {
+      String norm = stripTrailingSlashes(e.getKey());
+      allDirs.add(norm);
+      TreeSet<Integer> nt = dirTreeTgts.computeIfAbsent(norm, k -> new TreeSet<>());
+      for (int ot : e.getValue()) {
+        for (int r : contractActive.apply(ot)) {
+          nt.add(r);
+        }
+      }
+    }
+
+    // S6: Deduplicate DepSets + old targets per external repo before contracting, then reduce
+    // redundant transitive targets already covered by `target_rdeps` BFS.
+    TreeMap<String, TreeSet<Integer>> extNew = new TreeMap<>(UTF8_ORDER);
+    Set<String> allExtRepos = new TreeSet<>(UTF8_ORDER);
+    allExtRepos.addAll(extRepoArtSeeds.keySet());
+    allExtRepos.addAll(extRepoFileOpTargets.keySet());
+    for (String repo : allExtRepos) {
+      Set<Integer> seenDs = new HashSet<>();
+      List<Integer> arts = extRepoArtSeeds.get(repo);
+      if (arts != null) {
+        for (int artId : arts) {
+          for (int ds : artToDs.get(artId)) {
+            if (ds >= 0 && ds < depSetCount) {
+              seenDs.add(ds);
+            }
+          }
+        }
+      }
+      Set<Integer> oldTgts = new HashSet<>();
+      for (int ds : seenDs) {
+        oldTgts.addAll(dsActive.get(ds));
+        oldTgts.addAll(dsPruned.get(ds));
+      }
+      TreeSet<Integer> fileOpTgts = extRepoFileOpTargets.get(repo);
+      if (fileOpTgts != null) {
+        oldTgts.addAll(fileOpTgts);
+      }
+      TreeSet<Integer> nt = new TreeSet<>();
+      for (int ot : oldTgts) {
+        for (int r : contractActive.apply(ot)) {
+          nt.add(r);
+        }
+        for (int r : contractPruned.apply(ot)) {
+          nt.add(r);
+        }
+      }
+      if (!nt.isEmpty()) {
+        extNew.put(
+            repo,
+            reduceSeedSet(
+                nt, Collections.emptySet(), pkgTargetsNew, targetRdepsAdj, rdepsInDeg, numNew));
+      }
+    }
+
+    // 8. Intern strings and serialize exact TGR1 v1 binary payload.
     List<String> strings = new ArrayList<>();
     Map<String, Integer> strMap = new HashMap<>();
 
@@ -1393,11 +1994,10 @@ final class LocalSkycacheRdepsWriter {
     for (int i = 0; i < packages.size(); i++) {
       pkgSids[i] = internStr(strings, strMap, packages.get(i));
     }
-
-    int[] tgtLblSids = new int[targets.size()];
-    int[] tgtRcSids = new int[targets.size()];
-    List<List<Integer>> tgtTagSids = new ArrayList<>(targets.size());
-    for (int i = 0; i < targets.size(); i++) {
+    int[] tgtLblSids = new int[numNew];
+    int[] tgtRcSids = new int[numNew];
+    List<List<Integer>> tgtTagSids = new ArrayList<>(numNew);
+    for (int i = 0; i < numNew; i++) {
       TargetRecord t = targets.get(i);
       tgtLblSids[i] = internStr(strings, strMap, t.label);
       tgtRcSids[i] = internStr(strings, strMap, t.ruleClass);
@@ -1408,57 +2008,52 @@ final class LocalSkycacheRdepsWriter {
       tgtTagSids.add(ts);
     }
 
-    int[] artSids = new int[artPaths.size()];
-    for (int i = 0; i < artPaths.size(); i++) {
-      artSids[i] = internStr(strings, strMap, artPaths.get(i));
+    int[] fileSids = new int[filesMap.size()];
+    List<List<Integer>> fileAdj = new ArrayList<>(filesMap.size());
+    int idx = 0;
+    for (Map.Entry<String, TreeSet<Integer>> e : filesMap.entrySet()) {
+      fileSids[idx++] = internStr(strings, strMap, e.getKey());
+      fileAdj.add(new ArrayList<>(e.getValue()));
     }
 
-    int[] actMnemSids = new int[actions.size()];
-    List<List<Integer>> actOutAdj = new ArrayList<>(actions.size());
-    for (int i = 0; i < actions.size(); i++) {
-      ActionRecord a = actions.get(i);
-      actMnemSids[i] = internStr(strings, strMap, a.mnemonic);
-      List<Integer> outs = new ArrayList<>(a.outputs.length);
-      for (int o : a.outputs) {
-        outs.add(o);
-      }
-      actOutAdj.add(outs);
+    int[] pFileSids = new int[prunedFilesMap.size()];
+    List<List<Integer>> pFileAdj = new ArrayList<>(prunedFilesMap.size());
+    idx = 0;
+    for (Map.Entry<String, TreeSet<Integer>> e : prunedFilesMap.entrySet()) {
+      pFileSids[idx++] = internStr(strings, strMap, e.getKey());
+      pFileAdj.add(new ArrayList<>(e.getValue()));
     }
 
-    int[] fdSids = new int[fileDepPkgs.size()];
-    List<List<Integer>> fdPkgAdj = new ArrayList<>(fileDepPkgs.size());
-    List<List<Integer>> fdTgtAdj = new ArrayList<>(fileDepPkgs.size());
-    int fi = 0;
-    for (Map.Entry<String, TreeSet<Integer>> e : fileDepPkgs.entrySet()) {
-      fdSids[fi++] = internStr(strings, strMap, e.getKey());
+    int[] fdSids = new int[fdPkgsNew.size()];
+    List<List<Integer>> fdPkgAdj = new ArrayList<>(fdPkgsNew.size());
+    List<List<Integer>> fdTgtAdj = new ArrayList<>(fdPkgsNew.size());
+    idx = 0;
+    for (Map.Entry<String, TreeSet<Integer>> e : fdPkgsNew.entrySet()) {
+      fdSids[idx++] = internStr(strings, strMap, e.getKey());
       fdPkgAdj.add(new ArrayList<>(e.getValue()));
-      fdTgtAdj.add(new ArrayList<>(fileDepTargets.getOrDefault(e.getKey(), new TreeSet<>())));
+      fdTgtAdj.add(new ArrayList<>(fdTgtsNew.getOrDefault(e.getKey(), new TreeSet<>())));
     }
 
-    int[] ldSids = new int[listingDirPkgs.size()];
-    List<List<Integer>> ldPkgAdj = new ArrayList<>(listingDirPkgs.size());
-    List<List<Integer>> ldTgtAdj = new ArrayList<>(listingDirPkgs.size());
-    int li = 0;
-    for (Map.Entry<String, TreeSet<Integer>> e : listingDirPkgs.entrySet()) {
-      ldSids[li++] = internStr(strings, strMap, e.getKey());
-      ldPkgAdj.add(new ArrayList<>(e.getValue()));
-      ldTgtAdj.add(new ArrayList<>(listingDirTargets.getOrDefault(e.getKey(), new TreeSet<>())));
+    int[] dirSids = new int[allDirs.size()];
+    List<List<Integer>> dLpAdj = new ArrayList<>(allDirs.size());
+    List<List<Integer>> dLtAdj = new ArrayList<>(allDirs.size());
+    List<List<Integer>> dItAdj = new ArrayList<>(allDirs.size());
+    List<List<Integer>> dTtAdj = new ArrayList<>(allDirs.size());
+    idx = 0;
+    for (String d : allDirs) {
+      dirSids[idx++] = internStr(strings, strMap, d);
+      dLpAdj.add(new ArrayList<>(dirListPkgs.getOrDefault(d, new TreeSet<>())));
+      dLtAdj.add(new ArrayList<>(dirListTgts.getOrDefault(d, new TreeSet<>())));
+      dItAdj.add(new ArrayList<>(dirIncTgts.getOrDefault(d, new TreeSet<>())));
+      dTtAdj.add(new ArrayList<>(dirTreeTgts.getOrDefault(d, new TreeSet<>())));
     }
 
-    int[] erSids = new int[extRepoTargets.size()];
-    List<List<Integer>> erAdj = new ArrayList<>(extRepoTargets.size());
-    int ei = 0;
-    for (Map.Entry<String, TreeSet<Integer>> e : extRepoTargets.entrySet()) {
-      erSids[ei++] = internStr(strings, strMap, e.getKey());
+    int[] erSids = new int[extNew.size()];
+    List<List<Integer>> erAdj = new ArrayList<>(extNew.size());
+    idx = 0;
+    for (Map.Entry<String, TreeSet<Integer>> e : extNew.entrySet()) {
+      erSids[idx++] = internStr(strings, strMap, e.getKey());
       erAdj.add(new ArrayList<>(e.getValue()));
-    }
-
-    int[] irSids = new int[includeRootTargets.size()];
-    List<List<Integer>> irAdj = new ArrayList<>(includeRootTargets.size());
-    int ii = 0;
-    for (Map.Entry<String, TreeSet<Integer>> e : includeRootTargets.entrySet()) {
-      irSids[ii++] = internStr(strings, strMap, e.getKey());
-      irAdj.add(new ArrayList<>(e.getValue()));
     }
 
     ByteArrayOutputStream payload = new ByteArrayOutputStream(64 * 1024);
@@ -1466,16 +2061,14 @@ final class LocalSkycacheRdepsWriter {
     writeLpStr(payload, baselineSha);
     writeLpStr(payload, flagsHash);
 
-    // 1. Strings
     writeU32(payload, strings.size());
     for (String s : strings) {
       writeLpStr(payload, s);
     }
-    // 2. Packages
     writeU32Array(payload, pkgSids);
-    // 3. Targets + tags CSR
-    writeU32(payload, targets.size());
-    for (int i = 0; i < targets.size(); i++) {
+
+    writeU32(payload, numNew);
+    for (int i = 0; i < numNew; i++) {
       TargetRecord t = targets.get(i);
       writeU32(payload, tgtLblSids[i]);
       writeU32(payload, t.pkgId);
@@ -1483,61 +2076,54 @@ final class LocalSkycacheRdepsWriter {
       writeU32(payload, t.flags);
     }
     writeCsr(payload, tgtTagSids);
-    // 4. Artifacts
-    writeU32(payload, artPaths.size());
-    for (int i = 0; i < artPaths.size(); i++) {
-      writeU32(payload, artSids[i]);
-      payload.write(artIsTree.get(i) ? ART_IS_TREE : 0);
-    }
-    // 5. DepSet DAG CSRs
-    writeU32(payload, depSetCount);
-    writeCsrDedup(payload, artToDs);
-    writeCsrDedup(payload, dsToParents);
-    writeCsrDedup(payload, dsToActions);
-    writeCsrDedup(payload, declaredDsToActions);
-    // 6. Actions + outputs CSR
-    writeU32(payload, actions.size());
-    for (int i = 0; i < actions.size(); i++) {
-      ActionRecord a = actions.get(i);
-      writeU32(payload, a.targetId);
-      writeU32(payload, actMnemSids[i]);
-      byte af = 0;
-      if (a.discoversInputs) {
-        af |= ACT_DISCOVERS_INPUTS;
-      }
-      if (a.isNoCache) {
-        af |= ACT_NO_CACHE;
-      }
-      payload.write(af);
-    }
-    writeCsr(payload, actOutAdj);
-    // 7. FileDeps
+    writeCsr(payload, suiteAdj);
+    writeCsr(payload, targetRdepsAdj);
+    writeCsr(payload, prunedRdepsAdj);
+
+    writeU32Array(payload, fileSids);
+    writeCsr(payload, fileAdj);
+
+    writeU32Array(payload, pFileSids);
+    writeCsr(payload, pFileAdj);
+
     writeU32Array(payload, fdSids);
     writeCsr(payload, fdPkgAdj);
     writeCsr(payload, fdTgtAdj);
-    // 8. ListingDeps
-    writeU32Array(payload, ldSids);
-    writeCsr(payload, ldPkgAdj);
-    writeCsr(payload, ldTgtAdj);
-    // 9. ExtRepos
+
+    writeU32Array(payload, dirSids);
+    writeCsr(payload, dLpAdj);
+    writeCsr(payload, dLtAdj);
+    writeCsr(payload, dItAdj);
+    writeCsr(payload, dTtAdj);
+
     writeU32Array(payload, erSids);
     writeCsr(payload, erAdj);
-    // 10. IncludeRoots
-    writeU32Array(payload, irSids);
-    writeCsr(payload, irAdj);
+
+    ByteArrayOutputStream headerPrefix = new ByteArrayOutputStream(12);
+    headerPrefix.write(TGR1_MAGIC, 0, 4);
+    writeU32(headerPrefix, TGR1_VERSION);
+    writeU32(headerPrefix, featureFlags);
+    byte[] hdr12 = headerPrefix.toByteArray();
 
     byte[] body = payload.toByteArray();
     CRC32 crc = new CRC32();
+    crc.update(hdr12);
     crc.update(body);
     int crcVal = (int) crc.getValue();
 
     ByteArrayOutputStream out = new ByteArrayOutputStream(16 + body.length);
-    out.write(SKR1_MAGIC, 0, 4);
-    writeU32(out, SKR1_VERSION);
-    writeU32(out, featureFlags);
+    out.write(hdr12, 0, 12);
     writeU32(out, crcVal);
     out.write(body, 0, body.length);
     return out.toByteArray();
+  }
+
+  private static String stripTrailingSlashes(String s) {
+    int end = s.length();
+    while (end > 0 && s.charAt(end - 1) == '/') {
+      end--;
+    }
+    return s.substring(0, end);
   }
 
   private static int internStr(List<String> strings, Map<String, Integer> map, String s) {
@@ -1615,13 +2201,97 @@ final class LocalSkycacheRdepsWriter {
     writeCsr(out, deduped);
   }
 
-  private static boolean isBuildOrBzl(String p) {
-    if (p.endsWith(".bzl")) {
-      return true;
-    }
+  private static boolean isBuildFile(String p) {
     int slash = p.lastIndexOf('/');
     String base = slash >= 0 ? p.substring(slash + 1) : p;
     return base.equals("BUILD") || base.equals("BUILD.bazel");
+  }
+
+  private static boolean isBuildOrBzl(String p) {
+    return p.endsWith(".bzl") || isBuildFile(p);
+  }
+
+  /**
+   * Returns the deepest known Bazel package that owns directory {@code dir} (longest prefix match
+   * respecting Bazel subpackage boundaries), or {@code -1} if none exists.
+   */
+  private static int findOwnerPkgId(String dir, Map<String, Integer> pkgToId) {
+    String cur = dir;
+    while (true) {
+      Integer pid = pkgToId.get(cur);
+      if (pid != null) {
+        return pid;
+      }
+      if (cur.isEmpty()) {
+        return -1;
+      }
+      cur = parentDir(cur);
+    }
+  }
+
+  /**
+   * Cycle-safe transitive seed reduction: returns a minimal subset {@code reduced ⊆ seeds} such
+   * that {@code R*(coveredPkgs ∪ reduced) == R*(coveredPkgs ∪ seeds)} under {@code targetRdepsAdj}.
+   */
+  private static TreeSet<Integer> reduceSeedSet(
+      TreeSet<Integer> seeds,
+      Set<Integer> coveredPkgs,
+      List<List<Integer>> pkgTargetsNew,
+      List<List<Integer>> targetRdepsAdj,
+      int[] rdepsInDeg,
+      int numTargets) {
+    if (seeds.isEmpty()) {
+      return new TreeSet<>();
+    }
+    boolean[] visited = new boolean[numTargets];
+    ArrayDeque<Integer> q = new ArrayDeque<>();
+    for (int pid : coveredPkgs) {
+      for (int tid : pkgTargetsNew.get(pid)) {
+        if (!visited[tid]) {
+          visited[tid] = true;
+          q.add(tid);
+        }
+      }
+    }
+    while (!q.isEmpty()) {
+      int u = q.poll();
+      for (int v : targetRdepsAdj.get(u)) {
+        if (!visited[v]) {
+          visited[v] = true;
+          q.add(v);
+        }
+      }
+    }
+    List<Integer> ordered = new ArrayList<>();
+    for (int u : seeds) {
+      if (u >= 0 && u < numTargets && !visited[u]) {
+        ordered.add(u);
+      }
+    }
+    ordered.sort(
+        (a, b) -> {
+          int cmp = Integer.compare(rdepsInDeg[a], rdepsInDeg[b]);
+          return cmp != 0 ? cmp : Integer.compare(a, b);
+        });
+    TreeSet<Integer> reduced = new TreeSet<>();
+    for (int u : ordered) {
+      if (visited[u]) {
+        continue;
+      }
+      reduced.add(u);
+      visited[u] = true;
+      q.add(u);
+      while (!q.isEmpty()) {
+        int cur = q.poll();
+        for (int v : targetRdepsAdj.get(cur)) {
+          if (!visited[v]) {
+            visited[v] = true;
+            q.add(v);
+          }
+        }
+      }
+    }
+    return reduced;
   }
 
   @Nullable

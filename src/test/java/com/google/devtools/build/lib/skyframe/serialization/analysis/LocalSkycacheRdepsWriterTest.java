@@ -98,11 +98,16 @@ public final class LocalSkycacheRdepsWriterTest extends BuildIntegrationTestCase
 
     byte[] skr1 =
         LocalSkycacheRdepsWriter.buildSkr1Bytes(
-            graph, selected, fileOps, "deadbeef1234", "flags_abc");
+            graph,
+            selected,
+            fileOps,
+            "deadbeef1234",
+            "flags_abc",
+            /* workspaceComplete= */ true);
 
     assertThat(skr1.length).isGreaterThan(32);
-    // Verify magic "SKR1"
-    assertThat(new String(skr1, 0, 4, UTF_8)).isEqualTo("SKR1");
+    // Verify magic "TGR1" (collapsed target reverse graph v1)
+    assertThat(new String(skr1, 0, 4, UTF_8)).isEqualTo("TGR1");
     ByteBuffer hdr = ByteBuffer.wrap(skr1, 0, 16).order(ByteOrder.LITTLE_ENDIAN);
     hdr.position(4);
     int version = hdr.getInt();
@@ -113,10 +118,25 @@ public final class LocalSkycacheRdepsWriterTest extends BuildIntegrationTestCase
     assertThat(featureFlags & LocalSkycacheRdepsWriter.FEAT_FILE_DEPS).isNotEqualTo(0);
     assertThat(featureFlags & LocalSkycacheRdepsWriter.FEAT_LISTING_DEPS).isNotEqualTo(0);
     assertThat(featureFlags & LocalSkycacheRdepsWriter.FEAT_TARGET_META).isNotEqualTo(0);
+    assertThat(featureFlags & LocalSkycacheRdepsWriter.FEAT_WORKSPACE_COMPLETE).isNotEqualTo(0);
 
     CRC32 crc = new CRC32();
+    crc.update(skr1, 0, 12);
     crc.update(skr1, 16, skr1.length - 16);
     assertThat(storedCrc).isEqualTo((int) crc.getValue());
+
+    assertThat(
+            LocalSkycacheRdepsWriter.isWorkspaceCompleteTargetPatterns(
+                java.util.List.of("//...", "//rbe:verify_matrix")))
+        .isTrue();
+    assertThat(
+            LocalSkycacheRdepsWriter.isWorkspaceCompleteTargetPatterns(
+                java.util.List.of("//...", "-//rbe/verify/...")))
+        .isFalse();
+    assertThat(
+            LocalSkycacheRdepsWriter.isWorkspaceCompleteTargetPatterns(
+                java.util.List.of("//app:consumer")))
+        .isFalse();
 
     // Sanity-check key strings appear in the SKR1 string table.
     String asText = new String(skr1, UTF_8);

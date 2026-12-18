@@ -288,6 +288,9 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
                 });
         localMetadataStore.setReverseIndexFlagsHash(configAndStarlarkHash);
         localMetadataStore.setReverseIndexOutputPath(rdepsOut);
+        localMetadataStore.setReverseIndexWorkspaceComplete(
+            LocalSkycacheRdepsWriter.isWorkspaceCompleteTargetPatterns(
+                env.getOptions().getResidue()));
         localMetadataStore.setCurrentUploadContext(uploadCtx);
 
         Root wsRoot = Root.fromPath(env.getDirectories().getWorkspace());

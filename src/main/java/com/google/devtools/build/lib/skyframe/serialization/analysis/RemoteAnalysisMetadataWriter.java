@@ -62,4 +62,12 @@ public interface RemoteAnalysisMetadataWriter {
   default String getReverseIndexOutputPath() {
     return "";
   }
+
+  /**
+   * Returns true iff the uploading invocation covered the full main-repo workspace universe
+   * ({@code //...} without negative exclusions), allowing {@code FEAT_WORKSPACE_COMPLETE}.
+   */
+  default boolean isReverseIndexWorkspaceComplete() {
+    return false;
+  }
 }

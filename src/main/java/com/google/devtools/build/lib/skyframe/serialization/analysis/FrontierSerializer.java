@@ -124,7 +124,8 @@ public final class FrontierSerializer {
               selectedKeys,
               writerDeps.getFileOpNodes(),
               metadataWriter.getReverseIndexBaselineSha(),
-              metadataWriter.getReverseIndexFlagsHash());
+              metadataWriter.getReverseIndexFlagsHash(),
+              metadataWriter.isReverseIndexWorkspaceComplete());
       try {
         LocalSkycacheRdepsWriter.writeAtomicFile(Path.of(rdepsOut), skr1);
       } catch (IOException e) {
@@ -276,7 +277,8 @@ public final class FrontierSerializer {
             selectedKeys,
             writerDeps.getFileOpNodes(),
             metadataWriter.getReverseIndexBaselineSha(),
-            metadataWriter.getReverseIndexFlagsHash());
+            metadataWriter.getReverseIndexFlagsHash(),
+            metadataWriter.isReverseIndexWorkspaceComplete());
     metadataWriter.stageReverseIndex(skr1);
     reporter.handle(
         Event.info(

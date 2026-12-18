@@ -218,6 +218,7 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
   @Nullable private volatile byte[] stagedReverseIndex;
   private volatile String reverseIndexFlagsHash = "";
   private volatile String reverseIndexOutputPath = "";
+  private volatile boolean reverseIndexWorkspaceComplete = false;
 
   void setReverseIndexFlagsHash(String flagsHash) {
     this.reverseIndexFlagsHash = flagsHash != null ? flagsHash : "";
@@ -227,9 +228,18 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
     this.reverseIndexOutputPath = outputPath != null ? outputPath : "";
   }
 
+  void setReverseIndexWorkspaceComplete(boolean workspaceComplete) {
+    this.reverseIndexWorkspaceComplete = workspaceComplete;
+  }
+
   @Override
   public String getReverseIndexOutputPath() {
     return reverseIndexOutputPath;
+  }
+
+  @Override
+  public boolean isReverseIndexWorkspaceComplete() {
+    return reverseIndexWorkspaceComplete;
   }
 
   @Override
