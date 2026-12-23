@@ -32,6 +32,7 @@ import com.google.devtools.build.lib.skyframe.AbstractNestedFileOpNodes.NestedFi
 import com.google.devtools.build.lib.skyframe.DirectoryListingKey;
 import com.google.devtools.build.lib.skyframe.DirectoryListingValue;
 import com.google.devtools.build.lib.skyframe.FileKey;
+import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileExistenceKey;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNode;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.RemoteFileOpNode;
 import com.google.devtools.build.lib.skyframe.serialization.KeyBytesProvider;
@@ -488,8 +489,18 @@ public final class FileDependencySerializerTest {
   private record PersistedNode(
       ImmutableMultiset<PackedFingerprint> nodeDependencies,
       int fileCount,
+      int fileExistenceCount,
       int listingCount,
-      boolean hasSource) {}
+      boolean hasSource) {
+
+    private PersistedNode(
+        ImmutableMultiset<PackedFingerprint> nodeDependencies,
+        int fileCount,
+        int listingCount,
+        boolean hasSource) {
+      this(nodeDependencies, fileCount, /* fileExistenceCount= */ 0, listingCount, hasSource);
+    }
+  }
 
   private PersistedNode persisted(PackedFingerprint key) throws IOException {
     ArgumentCaptor<byte[]> bytes = ArgumentCaptor.forClass(byte[].class);
@@ -497,13 +508,15 @@ public final class FileDependencySerializerTest {
     CodedInputStream in = CodedInputStream.newInstance(bytes.getValue());
     int nodeCount = in.readInt32();
     int fileCount = in.readInt32();
+    int fileExistenceCount = in.readInt32();
     int listingCount = in.readInt32();
     boolean hasSource = in.readBool();
     var nodeDependencies = ImmutableMultiset.<PackedFingerprint>builder();
     for (int i = 0; i < nodeCount; i++) {
       nodeDependencies.add(PackedFingerprint.readFrom(in));
     }
-    return new PersistedNode(nodeDependencies.build(), fileCount, listingCount, hasSource);
+    return new PersistedNode(
+        nodeDependencies.build(), fileCount, fileExistenceCount, listingCount, hasSource);
   }
 
   private void assertQuiescent() {
@@ -546,6 +559,47 @@ public final class FileDependencySerializerTest {
             new PersistedNode(
                 ImmutableMultiset.of(infoB.cacheKey(), infoC.cacheKey()),
                 /* fileCount= */ 0,
+                /* listingCount= */ 0,
+                /* hasSource= */ false));
+    assertQuiescent();
+  }
+
+  @Test
+  public void fileExistence_isPersistedApartFromFileContents() throws Exception {
+    stubWriter();
+    FileKey contents = mockFile("contents.txt", 1L);
+    FileKey existence = mockFile("existence.txt", 2L);
+
+    var info = serialize(nested(contents, new FileExistenceKey(existence)));
+
+    assertThat(info.cardinality()).isEqualTo(2);
+    assertThat(persisted(info.cacheKey()))
+        .isEqualTo(
+            new PersistedNode(
+                ImmutableMultiset.of(),
+                /* fileCount= */ 1,
+                /* fileExistenceCount= */ 1,
+                /* listingCount= */ 0,
+                /* hasSource= */ false));
+    assertQuiescent();
+  }
+
+  @Test
+  public void fileContents_notPrunedByFileExistenceOnChild() throws Exception {
+    stubWriter();
+    FileKey file = mockFile("file.txt", 1L);
+    FileKey other = mockFile("other.txt", 2L);
+    AbstractNestedFileOpNodes child = nested(new FileExistenceKey(file), other);
+    var childInfo = serialize(child);
+
+    var info = serialize(nested(child, file));
+
+    assertThat(persisted(info.cacheKey()))
+        .isEqualTo(
+            new PersistedNode(
+                ImmutableMultiset.of(childInfo.cacheKey()),
+                /* fileCount= */ 1,
+                /* fileExistenceCount= */ 0,
                 /* listingCount= */ 0,
                 /* hasSource= */ false));
     assertQuiescent();

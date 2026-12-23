@@ -77,16 +77,16 @@ import javax.annotation.Nullable;
  * {@link FingerprintValueStore} with strictly read-only 2-layer support and O(K)-memory streaming
  * single-pack compaction.
  *
- * <p>On-disk layout under {@code <cacheDir>/v5/}:
+ * <p>On-disk layout under {@code <cacheDir>/v6/}:
  *
  * <ul>
- *   <li>{@code v5/store.id} — immutable UUID identifying the store generation.
- *   <li>{@code v5/gc.lock} — cross-process OS flock serializing {@code [flush -> manifest]} and
+ *   <li>{@code v6/store.id} — immutable UUID identifying the store generation.
+ *   <li>{@code v6/gc.lock} — cross-process OS flock serializing {@code [flush -> manifest]} and
  *       compaction/pruning windows (formally verified in {@code LocalAnalysisCacheV5.tla}).
- *   <li>{@code v5/chunks/seg-<uuid>.pack} — shared content-addressed chunks and root entries.
- *   <li>{@code v5/inv/<snapshotDigest>/seg-<uuid>.pack} — snapshot-namespaced invalidation DAGs.
- *   <li>{@code v5/metadata/} — checksummed immutable baseline manifests.
- *   <li>{@code v5/tmp/} — same-filesystem staging area for atomic segment publication.
+ *   <li>{@code v6/chunks/seg-<uuid>.pack} — shared content-addressed chunks and root entries.
+ *   <li>{@code v6/inv/<snapshotDigest>/seg-<uuid>.pack} — snapshot-namespaced invalidation DAGs.
+ *   <li>{@code v6/metadata/} — checksummed immutable baseline manifests.
+ *   <li>{@code v6/tmp/} — same-filesystem staging area for atomic segment publication.
  * </ul>
  *
  * <p>Each {@code SKY5} packfile consists of:
@@ -107,7 +107,7 @@ import javax.annotation.Nullable;
  */
 public final class LocalDiskFingerprintValueStore implements FingerprintValueStore, Closeable {
 
-  static final String FORMAT_VERSION_DIR = "v5";
+  static final String FORMAT_VERSION_DIR = "v6";
   static final String STORE_ID_FILENAME = "store.id";
   static final String GC_LOCK_FILENAME = "gc.lock";
 
@@ -164,7 +164,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
 
   /**
    * Snapshot of a store directory's canonical path, filesystem identity (inode/device key), and
-   * immutable {@code v5/store.id} token. Detects both symlink switches and in-place directory
+   * immutable {@code v6/store.id} token. Detects both symlink switches and in-place directory
    * replacements at the same pathname across commands on a persistent Bazel server.
    */
   record DirIdentity(
@@ -226,7 +226,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   }
 
   /**
-   * Cross-process + in-process lock over {@code v5/gc.lock} protecting publication ({@code [flush ->
+   * Cross-process + in-process lock over {@code v6/gc.lock} protecting publication ({@code [flush ->
    * manifest]}), compaction/pruning windows (exclusive), and download snapshot pinning (shared).
    * Supports reentrant nesting on the same thread and composite multi-store locking in deterministic
    * path order.
@@ -314,7 +314,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   private volatile boolean closed = false;
 
   // Compact primitive key tracker recording all chunk keys touched (novel + deduplicated) during
-  // an active standalone upload. Persisted to v5/live/<manifestFileId>.keys before manifest link
+  // an active standalone upload. Persisted to v6/live/<manifestFileId>.keys before manifest link
   // and immediately released to null so zero per-upload key memory persists across builds.
   @Nullable private volatile CompactKey128Set currentUploadChunkKeys;
 
@@ -427,7 +427,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     }
   }
 
-  /** Acquires the cross-process + in-process exclusive lock on {@code v5/gc.lock}. */
+  /** Acquires the cross-process + in-process exclusive lock on {@code v6/gc.lock}. */
   StoreLock acquireExclusiveStoreLock() throws IOException {
     ensureOpen();
     if (readOnly) {
@@ -475,7 +475,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   }
 
   /**
-   * Acquires shared cross-process read lock(s) on {@code v5/gc.lock} (for both {@code baseStore}
+   * Acquires shared cross-process read lock(s) on {@code v6/gc.lock} (for both {@code baseStore}
    * and local store in deterministic path order) so download readers can verify a manifest and pin
    * its chunk + invalidation mappings atomically against concurrent destructive GC. Never writes or
    * creates files on a read-only store.
@@ -579,9 +579,9 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   }
 
   /**
-   * Fresh, throwing on-disk check used when {@code v5/gc.lock} is absent on a read-only store.
-   * Permits lockless access ONLY if (a) {@code v5/} does not exist or contains zero chunk packs and
-   * zero manifests on disk right now (never relying on cached segment counts), OR (b) {@code v5/}
+   * Fresh, throwing on-disk check used when {@code v6/gc.lock} is absent on a read-only store.
+   * Permits lockless access ONLY if (a) {@code v6/} does not exist or contains zero chunk packs and
+   * zero manifests on disk right now (never relying on cached segment counts), OR (b) {@code v6/}
    * has affirmative POSIX immutability (zero owner/group/other write permission bits). Fails closed
    * on any filesystem attribute or directory-iteration I/O error.
    */
@@ -916,8 +916,8 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
 
   /**
    * Durably persists the exact sorted chunk key closure of {@code manifestFileId} into {@code
-   * v5/live/<manifestFileId>.keys} (fsync + atomic rename + {@code liveDir} fsync) and releases the
-   * in-memory key tracker. Must be called under {@code v5/gc.lock} before linking the manifest.
+   * v6/live/<manifestFileId>.keys} (fsync + atomic rename + {@code liveDir} fsync) and releases the
+   * in-memory key tracker. Must be called under {@code v6/gc.lock} before linking the manifest.
    */
   void writeLiveKeysFile(String manifestFileId) throws IOException {
     ensureOpen();
@@ -947,8 +947,8 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   }
 
   /**
-   * Bounds retained manifests, unreferenced {@code v5/inv/<snap>} directories, and {@code
-   * v5/live/*.keys} sidecars under {@code v5/gc.lock} even when an upload is fully deduplicated or
+   * Bounds retained manifests, unreferenced {@code v6/inv/<snap>} directories, and {@code
+   * v6/live/*.keys} sidecars under {@code v6/gc.lock} even when an upload is fully deduplicated or
    * stays below compaction/GC thresholds.
    */
   void pruneExcessManifestsAndLiveKeys(LocalSkycacheMetadataStore metaStore, int retainPerConfig)
@@ -987,7 +987,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     }
     for (Path scopeDir : invDirs) {
       String snap = scopeDir.getFileName().toString();
-      // Never touch foreign directories under v5/inv/; managed snapshot scopes are 64-char hex.
+      // Never touch foreign directories under v6/inv/; managed snapshot scopes are 64-char hex.
       if (!isValidHex64(snap)) {
         continue;
       }
@@ -1193,7 +1193,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   /**
    * Cross-process locked, crash-safe, O(K)-memory streaming compactor with multi-pack rollover.
    *
-   * <p>Holds {@code v5/gc.lock} for the entire compaction and pruning window so concurrent writers
+   * <p>Holds {@code v6/gc.lock} for the entire compaction and pruning window so concurrent writers
    * publishing segments + manifests cannot race with pruning. Aborts manifest/invalidation pruning
    * completely if any manifest read or directory sync fails with an I/O error.
    */
@@ -1249,22 +1249,22 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   }
 
   /**
-   * Reachability-filtered mark-and-sweep compaction under {@code v5/gc.lock} driven entirely by
-   * durable on-disk per-manifest live-key sidecars ({@code v5/live/<manifestFileId>.keys}).
+   * Reachability-filtered mark-and-sweep compaction under {@code v6/gc.lock} driven entirely by
+   * durable on-disk per-manifest live-key sidecars ({@code v6/live/<manifestFileId>.keys}).
    *
    * <p>Enforces strict durability and cross-process reachability guarantees:
    *
    * <ol>
    *   <li>Strictly lists all verified manifests on disk under {@code gc.lock} and selects up to
    *       {@code retainManifests} newest manifests (always including {@code currentManifestFileId})
-   *       that each possess a CRC-verified {@code v5/live/<id>.keys} reachability file. Fails
+   *       that each possess a CRC-verified {@code v6/live/<id>.keys} reachability file. Fails
    *       closed (no destructive sweep) if {@code currentManifestFileId} lacks a verified live-key
    *       file or any manifest attribute/read I/O error occurs.
    *   <li>Durably prunes ALL manifests outside the selected manifest IDs via {@link
    *       LocalSkycacheMetadataStore#pruneManifestsExceptIds} + unconditional {@code
    *       syncDirectoryRequired(metaDir)} BEFORE any chunk or invalidation deletion.
-   *   <li>Prunes unreferenced {@code v5/inv/<snap>} directories and {@code v5/live/*.keys} files.
-   *   <li>Streams a multi-pack-safe rewrite of {@code v5/chunks/} retaining the exact union of
+   *   <li>Prunes unreferenced {@code v6/inv/<snap>} directories and {@code v6/live/*.keys} files.
+   *   <li>Streams a multi-pack-safe rewrite of {@code v6/chunks/} retaining the exact union of
    *       chunk keys from all surviving manifests' {@code .keys} files (without decompressing dead
    *       entries), verifies every replacement pack, syncs {@code chunksDir}, installs the new
    *       mappings, and unlinks superseded packs.
@@ -1291,7 +1291,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       chunksNamespace.refresh();
       int chunkSegsBefore = chunksNamespace.loadedSegmentCount();
 
-      // 1. Read verified on-disk manifests + verified v5/live/<id>.keys reachability sidecars.
+      // 1. Read verified on-disk manifests + verified v6/live/<id>.keys reachability sidecars.
       List<LocalSkycacheMetadataStore.BaselineRecord> allManifests =
           metaStore.listBaselinesStrict();
       allManifests.sort(
@@ -1351,7 +1351,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       int invCompacted = invCounts[0];
       int invPruned = invCounts[1];
 
-      // 4. Prune unreferenced v5/live/*.keys files.
+      // 4. Prune unreferenced v6/live/*.keys files.
       pruneUnreferencedLiveKeyFilesLocked(retainedManifestIds);
 
       // 5. Merge live chunk key sets of all surviving manifests and rewrite chunks/ (runs even on
@@ -1375,7 +1375,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
 
   /**
    * Recovers abandoned {@code compact-*.tmp} spool files left by a previously crashed compactor.
-   * Safe because compaction exclusively runs while holding {@code v5/gc.lock}.
+   * Safe because compaction exclusively runs while holding {@code v6/gc.lock}.
    */
   private void cleanupAbandonedCompactionTempsLocked() {
     if (tmpDir == null || !Files.isDirectory(tmpDir, LinkOption.NOFOLLOW_LINKS)) {
@@ -1842,7 +1842,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
    * 16-shard primitive open-addressed hash set of {@link Key128} values storing raw {@code long[]}
    * / {@code byte[]} arrays (~24 bytes/key at 70% load factor, zero per-key heap objects). Used
    * only during an active standalone upload and discarded immediately after persisting {@code
-   * v5/live/<manifestFileId>.keys}.
+   * v6/live/<manifestFileId>.keys}.
    */
   private static final class CompactKey128Set {
     private static final int SHARDS = 16;
@@ -2115,7 +2115,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
 
   /**
    * Immutable sorted 17-byte-per-entry packed key array backed by durable CRC32-verified {@code
-   * v5/live/<manifestFileId>.keys} files. Supports zero-allocation O(log N) lookup and linear-time
+   * v6/live/<manifestFileId>.keys} files. Supports zero-allocation O(log N) lookup and linear-time
    * union merging during mark-and-sweep GC.
    */
   private static final class PackedKey128Set {
@@ -3344,7 +3344,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
 
   /**
    * Manages immutable mmap'd {@code SKY5} packfiles plus one transaction-isolated block-compressed
-   * staging writer for a single namespace ({@code v5/chunks} or {@code v5/inv/<snapshotDigest>}).
+   * staging writer for a single namespace ({@code v6/chunks} or {@code v6/inv/<snapshotDigest>}).
    */
   private static final class SegmentNamespace implements Closeable {
     private final Path dir;

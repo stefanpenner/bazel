@@ -18,6 +18,7 @@ import static com.google.common.base.Preconditions.checkState;
 
 import com.google.devtools.build.lib.skyframe.DirectoryListingKey;
 import com.google.devtools.build.lib.skyframe.FileKey;
+import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileExistenceKey;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNode;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import java.util.concurrent.ConcurrentHashMap;
@@ -139,6 +140,10 @@ final class LeafIdAssignment {
    *
    * <p>There is no source-channel counterpart: a directory listing is never a source dependency.
    */
+  int getAnalysisId(FileExistenceKey key) {
+    return lookupAnalysisId(key);
+  }
+
   int getAnalysisId(DirectoryListingKey key) {
     return lookupAnalysisId(key);
   }

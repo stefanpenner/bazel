@@ -102,6 +102,7 @@ public final class LocalSkycacheAnalysisCacheClientTest {
     out.writeInt32NoTag(0);
     out.writeInt32NoTag(files);
     out.writeInt32NoTag(0);
+    out.writeInt32NoTag(0);
     out.writeInt32NoTag(sources);
     out.writeStringNoTag(FILE_KEY);
     out.flush();

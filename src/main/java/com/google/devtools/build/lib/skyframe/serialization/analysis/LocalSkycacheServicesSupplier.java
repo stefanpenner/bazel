@@ -321,7 +321,7 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
       }
 
       // Download mode: pin baseline manifest + chunk mappings + invalidation mappings atomically
-      // under shared v5/gc.lock so concurrent destructive GC cannot unlink a selected generation
+      // under shared v6/gc.lock so concurrent destructive GC cannot unlink a selected generation
       // mid-selection. Retries up to 3 times if a selected manifest disappears between ranking and
       // pinning.
       BaselineRecord baseline = null;
@@ -699,7 +699,7 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
         return;
       }
       if (gcEnabled) {
-        // Bound retained manifests + v5/live/*.keys sidecars even on fully deduplicated uploads
+        // Bound retained manifests + v6/live/*.keys sidecars even on fully deduplicated uploads
         // that stay below chunk-GC and segment-count thresholds.
         store.pruneExcessManifestsAndLiveKeys(metaStore, effectiveRetain);
         pruneBaselineRdepsDirs(cacheRoot, metaStore);

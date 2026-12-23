@@ -50,7 +50,14 @@ import com.google.devtools.build.lib.testutil.TestConstants;
 import com.google.devtools.build.lib.versioning.LongVersionGetter;
 import com.google.devtools.build.skyframe.SkyKey;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -268,11 +275,16 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
     }
   }
 
-  /** Primes an on-disk store with {@code //app:one}, whose value is large. */
-  private void primeLocalSkycache() throws Exception {
+  /** Replaces the in-memory store with an empty on-disk store. */
+  private void useLocalSkycache() throws Exception {
     localSkycache = new LocalSkycacheServicesSupplier();
     createRuntimeWrapper();
     addOptions("--experimental_local_skycache_dir=" + getWorkspace().getParentDirectory() + "/sky");
+  }
+
+  /** Primes an on-disk store with {@code //app:one}, whose value is large. */
+  private void primeLocalSkycache() throws Exception {
+    useLocalSkycache();
     write(
         "app/rule.bzl",
         """
@@ -296,6 +308,11 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
         "load(':rule.bzl', 'app', 'noise')",
         "app(name = 'one', platform = '//platform:p', deprecation = noise())");
     writePlatform("v1");
+    commitWorkspace();
+    assertUploadSuccess("//app:one");
+  }
+
+  private void commitWorkspace() throws Exception {
     git("init", "-q");
     // A background Git process would write to the workspace while the test deletes it.
     git("config", "maintenance.auto", "false");
@@ -303,7 +320,6 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
     git("config", "core.fsmonitor", "false");
     git("add", "-A");
     git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init");
-    assertUploadSuccess("//app:one");
   }
 
   private void writePlatform(String text) throws Exception {
@@ -423,5 +439,260 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
     addOptions("--compilation_mode=fastbuild");
     assertThat(buildAppCold(DOWNLOAD_MODE_OPTION)).isEqualTo("v1");
     assertThat(hitConfiguredTargets()).contains("//app:one");
+  }
+
+  /** Primes the store with a package that globs over a subpackage, and with a user of a .bzl file. */
+  private void primePackageBoundaries() throws Exception {
+    useLocalSkycache();
+    write("a/BUILD", "filegroup(name = 'x', srcs = glob(['**']))");
+    write("a/f.txt", "f");
+    write("a/new/g.txt", "g");
+    write("a/sub/BUILD", "filegroup(name = 's')");
+    write("a/sub/h.txt", "h");
+    write("defs/BUILD", "filegroup(name = 'd')");
+    write(
+        "defs/x.bzl",
+        """
+        def x(name):
+            native.filegroup(name = name)
+        """);
+    write("b/BUILD", "load('//defs:x.bzl', 'x')", "x(name = 'y')");
+    commitWorkspace();
+    assertUploadSuccess("//a:x", "//b:y");
+
+    assertThat(hitsAfterColdBuild("//a:x", "//b:y")).containsAtLeast("//a:x", "//b:y");
+  }
+
+  /**
+   * Builds {@code targets} with an empty graph and the store, and returns the configured targets
+   * that the store supplied.
+   */
+  private ImmutableSet<String> hitsAfterColdBuild(String... targets) throws Exception {
+    getSkyframeExecutor().resetEvaluator();
+    addOptions(DOWNLOAD_MODE_OPTION);
+    buildTarget(targets);
+    return hitConfiguredTargets();
+  }
+
+  private void append(String path, String line) throws Exception {
+    Files.writeString(workspacePath(path), line + "\n", StandardOpenOption.APPEND);
+  }
+
+  private Path workspacePath(String path) {
+    return Path.of(getWorkspace().getRelative(path).getPathString());
+  }
+
+  @Test
+  public void subpackageBuildFileContentEdit_keepsHitOfGlobbingPackage() throws Exception {
+    primePackageBoundaries();
+    append("a/sub/BUILD", "# comment");
+    assertThat(hitsAfterColdBuild("//a:x")).contains("//a:x");
+  }
+
+  @Test
+  public void bzlPackageBuildFileContentEdit_keepsHitOfLoadingPackage() throws Exception {
+    primePackageBoundaries();
+    append("defs/BUILD", "# comment");
+    assertThat(hitsAfterColdBuild("//b:y")).contains("//b:y");
+  }
+
+  @Test
+  public void buildFileContentEdit_missesItsOwnPackage() throws Exception {
+    primePackageBoundaries();
+    append("a/BUILD", "# comment");
+    assertThat(hitsAfterColdBuild("//a:x")).doesNotContain("//a:x");
+  }
+
+  @Test
+  public void subpackageBuildFileDeleted_missesGlobbingPackage() throws Exception {
+    primePackageBoundaries();
+    Files.delete(workspacePath("a/sub/BUILD"));
+    assertThat(hitsAfterColdBuild("//a:x")).doesNotContain("//a:x");
+  }
+
+  @Test
+  public void subpackageBuildFileAdded_missesGlobbingPackage() throws Exception {
+    primePackageBoundaries();
+    write("a/new/BUILD", "");
+    assertThat(hitsAfterColdBuild("//a:x")).doesNotContain("//a:x");
+  }
+
+  @Test
+  public void subpackageBuildFileReplacedWithSymlink_missesGlobbingPackage() throws Exception {
+    primePackageBoundaries();
+    Files.delete(workspacePath("a/sub/BUILD"));
+    Files.createSymbolicLink(workspacePath("a/sub/BUILD"), Path.of("h.txt"));
+    assertThat(hitsAfterColdBuild("//a:x")).doesNotContain("//a:x");
+  }
+
+  @Test
+  public void subpackageBuildFileReplacedWithDirectory_missesGlobbingPackage() throws Exception {
+    primePackageBoundaries();
+    Files.delete(workspacePath("a/sub/BUILD"));
+    Files.createDirectory(workspacePath("a/sub/BUILD"));
+    assertThat(hitsAfterColdBuild("//a:x")).doesNotContain("//a:x");
+  }
+
+  /**
+   * Compares cached builds of random package trees with uncached builds after random edits.
+   *
+   * <p>A content edit to a BUILD file must invalidate exactly the targets that load its package.
+   * No edit may change the output of a cached build relative to an uncached one.
+   */
+  @Test
+  public void randomPackageTrees_cachedBuildMatchesUncachedBuild() throws Exception {
+    var random = new Random(20261223);
+    useLocalSkycache();
+    write(
+        "rules/rule.bzl",
+        """
+        TextInfo = provider(fields = ["text"])
+        def _node_impl(ctx):
+            text = "|".join(
+                [ctx.attr.text] +
+                sorted([f.short_path for f in ctx.files.srcs]) +
+                ["(" + d[TextInfo].text + ")" for d in ctx.attr.deps],
+            )
+            out = ctx.actions.declare_file(ctx.label.name + ".out")
+            ctx.actions.write(out, text)
+            return [TextInfo(text = text), DefaultInfo(files = depset([out]))]
+        node = rule(implementation = _node_impl, attrs = {
+            "text": attr.string(),
+            "srcs": attr.label_list(allow_files = True),
+            "deps": attr.label_list(),
+        })
+        """);
+    write("rules/BUILD", "");
+
+    int size = 6;
+    var packages = new ArrayList<String>();
+    // users.get(i) holds every package whose target needs package i, including i.
+    var users = new ArrayList<Set<Integer>>();
+    for (int i = 0; i < size; i++) {
+      packages.add(
+          i == 0 || random.nextInt(4) == 0
+              ? "p" + i
+              : packages.get(random.nextInt(i)) + (random.nextBoolean() ? "/mid" : "") + "/p" + i);
+      users.add(new HashSet<>(Set.of(i)));
+      String deps = "";
+      if (i > 0 && random.nextBoolean()) {
+        int dep = random.nextInt(i);
+        deps = "'//" + packages.get(dep) + ":t'";
+        for (Set<Integer> usersOfPackage : users) {
+          if (usersOfPackage.contains(dep)) {
+            usersOfPackage.add(i);
+          }
+        }
+      }
+      write(packages.get(i) + "/v.bzl", "V = 'v" + i + "'");
+      write(packages.get(i) + "/data/f.txt", "f");
+      write(
+          packages.get(i) + "/BUILD",
+          "load('//rules:rule.bzl', 'node')",
+          "load('//" + packages.get(random.nextInt(i + 1)) + ":v.bzl', 'V')",
+          "node(name = 't', text = V, srcs = glob(['**']), deps = [" + deps + "])");
+    }
+    commitWorkspace();
+    var all = packages.stream().map(p -> "//" + p + ":t").toArray(String[]::new);
+    assertUploadSuccess(all);
+
+    for (int i = 0; i < size; i++) {
+      String edited = packages.get(i);
+      append(edited + "/BUILD", "node(name = 'extra" + i + "')");
+      var expectedMisses = new HashSet<String>();
+      for (int user : users.get(i)) {
+        expectedMisses.add(all[user]);
+      }
+
+      ImmutableSet<String> hits = hitsAfterColdBuild(all);
+      var misses = new HashSet<>(ImmutableSet.copyOf(all));
+      misses.removeAll(hits);
+      assertWithMessage("misses after an edit to %s/BUILD", edited)
+          .that(misses)
+          .containsExactlyElementsIn(expectedMisses);
+      assertCachedOutputsMatchUncached(all);
+      restoreCommittedOutputs(all);
+    }
+
+    for (int i = 0; i < size; i++) {
+      // A new package takes files from the glob of the enclosing package.
+      write(packages.get(i) + "/data/BUILD", "");
+      var unused = hitsAfterColdBuild(all);
+      assertCachedOutputsMatchUncached(all);
+      Files.delete(workspacePath(packages.get(i) + "/data/BUILD"));
+      restoreCommittedOutputs(all);
+    }
+
+    for (int i = 0; i < size; i++) {
+      // A deleted package gives its files to the glob of the enclosing package.
+      String deleted = packages.get(i);
+      Files.delete(workspacePath(deleted + "/BUILD"));
+      String[] remaining = remainingTargets(all, users.get(i), deleted);
+      if (remaining.length > 0) {
+        var unused = hitsAfterColdBuild(remaining);
+        assertCachedOutputsMatchUncached(remaining);
+      }
+      restoreCommittedOutputs(all);
+    }
+  }
+
+  /**
+   * Reverts the edits, and writes the outputs of the committed workspace to disk.
+   *
+   * <p>A cached action does not replace an output that an earlier build left on disk. So a stale
+   * output there would look like a stale cache entry.
+   */
+  private void restoreCommittedOutputs(String... targets) throws Exception {
+    git("checkout", "-q", "--", ".");
+    getSkyframeExecutor().resetEvaluator();
+    addOptions(OFF_MODE_OPTION);
+    buildTarget(targets);
+  }
+
+  /** The targets that still build after the BUILD file of {@code deleted} is gone. */
+  private String[] remainingTargets(String[] all, Set<Integer> users, String deleted)
+      throws Exception {
+    var broken = new HashSet<String>();
+    for (int user : users) {
+      broken.add(all[user]);
+    }
+    // A load from the deleted package fails, and so does each user of the package that loads.
+    boolean changed = true;
+    while (changed) {
+      changed = false;
+      for (String target : all) {
+        String build = Files.readString(buildFileOf(target, deleted));
+        boolean isBroken =
+            build.contains("'//" + deleted + ":v.bzl'")
+                || broken.stream().anyMatch(b -> build.contains("'" + b + "'"));
+        if (isBroken && broken.add(target)) {
+          changed = true;
+        }
+      }
+    }
+    return Arrays.stream(all).filter(t -> !broken.contains(t)).toArray(String[]::new);
+  }
+
+  /** The BUILD file of {@code target}, or an empty file if that is the deleted one. */
+  private Path buildFileOf(String target, String deleted) {
+    String pkg = target.substring(2, target.indexOf(':'));
+    return workspacePath(pkg.equals(deleted) ? "rules/BUILD" : pkg + "/BUILD");
+  }
+
+  /** Asserts that the last build and an uncached cold build have the same outputs. */
+  private void assertCachedOutputsMatchUncached(String... targets) throws Exception {
+    ImmutableList<String> cached = outputs(targets);
+    getSkyframeExecutor().resetEvaluator();
+    addOptions(OFF_MODE_OPTION);
+    buildTarget(targets);
+    assertThat(cached).containsExactlyElementsIn(outputs(targets)).inOrder();
+  }
+
+  private ImmutableList<String> outputs(String... targets) throws Exception {
+    var outputs = ImmutableList.<String>builder();
+    for (String target : targets) {
+      outputs.add(readContentAsLatin1String(getOnlyElement(getArtifacts(target))));
+    }
+    return outputs.build();
   }
 }

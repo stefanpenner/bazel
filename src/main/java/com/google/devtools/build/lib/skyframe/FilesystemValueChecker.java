@@ -234,7 +234,7 @@ public class FilesystemValueChecker {
 
     ExecutorService executor =
         Executors.newFixedThreadPool(
-            numShards,
+            numThreads,
             new ThreadFactoryBuilder()
                 .setNameFormat("FileSystem Output File Invalidator %d")
                 .build());

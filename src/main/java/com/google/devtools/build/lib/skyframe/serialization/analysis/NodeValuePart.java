@@ -19,6 +19,7 @@ import com.google.devtools.build.lib.skyframe.serialization.ProfilerLocationProv
 public enum NodeValuePart implements ProfilerLocationProvider {
   NODE_DEPENDENCIES("[NodeDependencies]"),
   FILE_KEYS("[FileKeys]"),
+  FILE_EXISTENCE_KEYS("[FileExistenceKeys]"),
   LISTING_KEYS("[ListingKeys]"),
   SOURCE_FILE("[SourceFile]");
 

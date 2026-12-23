@@ -30,6 +30,7 @@ import com.google.devtools.build.lib.actions.ActionLookupKey;
 import com.google.devtools.build.lib.actions.ActionLookupSummaryKey;
 import com.google.devtools.build.lib.actions.Artifact.DerivedArtifact;
 import com.google.devtools.build.lib.actions.Artifact.SourceArtifact;
+import com.google.devtools.build.lib.actions.FileValue;
 import com.google.devtools.build.lib.analysis.configuredtargets.InputFileConfiguredTarget;
 import com.google.devtools.build.lib.bugreport.BugReport;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
@@ -41,11 +42,13 @@ import com.google.devtools.build.lib.skyframe.AbstractNestedFileOpNodes;
 import com.google.devtools.build.lib.skyframe.FileKey;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.EmptyFileOpNode;
+import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileExistenceKey;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNode;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNodeOrEmpty;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FutureFileOpNode;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.RemoteFileOpNode;
 import com.google.devtools.build.lib.skyframe.NonRuleConfiguredTargetValue;
+import com.google.devtools.build.lib.skyframe.SkyFunctions;
 import com.google.devtools.build.lib.skyframe.config.BaselineOptionsFunction;
 import com.google.devtools.build.lib.skyframe.serialization.DeserializedSkyValue;
 import com.google.devtools.build.skyframe.InMemoryGraph;
@@ -269,12 +272,32 @@ public final class FileOpNodeMemoizingLookup {
       }
     }
 
+    boolean isPackageLookup = key.functionName().equals(SkyFunctions.PACKAGE_LOOKUP);
     for (SkyKey dep : directDeps) {
       switch (dep) {
+        case FileKey file when isPackageLookup && isRegularFileWithoutSymlinks(file) ->
+            collector.addNode(new FileExistenceKey(file));
         case FileOpNode immediateNode -> collector.addNode(immediateNode);
         default -> addNodeForKey(dep, collector);
       }
     }
+  }
+
+  /**
+   * Whether a package lookup that depends on {@code file} depends only on its existence.
+   *
+   * <p>A package lookup checks that a BUILD file is a file, but does not read it. A package that
+   * reads its BUILD file has its own dependency on the contents. For a symlink, the target matters
+   * too, so the caller must keep the dependency on the contents.
+   */
+  private boolean isRegularFileWithoutSymlinks(FileKey file) {
+    InMemoryNodeEntry entry = graph.getIfPresent(file);
+    return entry != null
+        && entry.getValue() instanceof FileValue value
+        && value.isFile()
+        && !value.isSpecialFile()
+        && !value.isSymlink()
+        && value.realRootedPath(file.argument()).equals(file.argument());
   }
 
   private void addNodeForKey(SkyKey key, FileOpNodeCollector collector) {
@@ -323,6 +346,9 @@ public final class FileOpNodeMemoizingLookup {
           && !selectedKeys.contains(key)) {
         graph.removeIfDone(key);
       }
+      // A dependency on the contents of a file covers the one on its existence.
+      nodes.removeIf(
+          node -> node instanceof FileExistenceKey existence && nodes.contains(existence.file()));
       return AbstractNestedFileOpNodes.from(nodes, sourceFile);
     }
 

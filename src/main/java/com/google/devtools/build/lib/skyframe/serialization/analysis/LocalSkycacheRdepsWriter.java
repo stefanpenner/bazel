@@ -39,6 +39,7 @@ import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.DirectoryListingKey;
 import com.google.devtools.build.lib.skyframe.FileKey;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture;
+import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileExistenceKey;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNode;
 import com.google.devtools.build.lib.skyframe.PackageValue;
 import com.google.devtools.build.lib.skyframe.RuleConfiguredTargetValue;
@@ -622,8 +623,11 @@ final class LocalSkycacheRdepsWriter {
 
       // Walk the FileOpNode DAG once iteratively to build reverse edges + leaf seeds.
       while (!stack.isEmpty()) {
-        FileOpNode cur = stack.pop();
-        int curId = opToId.get(cur);
+        FileOpNode popped = stack.pop();
+        int curId = opToId.get(popped);
+        // The index lists every target that an edit can reach, so it does not distinguish a
+        // dependency on the existence of a file from one on its contents.
+        FileOpNode cur = popped instanceof FileExistenceKey existence ? existence.file() : popped;
         if (cur instanceof FileKey fk) {
           Root root = fk.argument().getRoot();
           if (isMainRepoRoot(root, mainRepoRoots)) {

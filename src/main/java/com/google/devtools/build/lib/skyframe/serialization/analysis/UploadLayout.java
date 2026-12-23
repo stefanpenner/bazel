@@ -28,6 +28,7 @@ import com.google.devtools.build.lib.skyframe.AbstractNestedFileOpNodes.NestedFi
 import com.google.devtools.build.lib.skyframe.DirectoryListingKey;
 import com.google.devtools.build.lib.skyframe.FileKey;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.EmptyFileOpNode;
+import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileExistenceKey;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNode;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNodeOrEmpty;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.RemoteFileOpNode;
@@ -313,6 +314,7 @@ final class UploadLayout {
     private void visitRoot(FileOpNode root) {
       switch (root) {
         case FileKey file -> assignAnalysisId(file);
+        case FileExistenceKey existence -> assignAnalysisId(existence);
         case DirectoryListingKey listing -> assignAnalysisId(listing);
         case AbstractNestedFileOpNodes nested -> visitNested(nested);
         case RemoteFileOpNode _ -> {}
@@ -328,6 +330,7 @@ final class UploadLayout {
       for (int i = 0; i < node.analysisDependenciesCount(); i++) {
         switch (node.getAnalysisDependency(i)) {
           case FileKey file -> assignAnalysisId(file);
+          case FileExistenceKey existence -> assignAnalysisId(existence);
           case DirectoryListingKey listing -> assignAnalysisId(listing);
           case AbstractNestedFileOpNodes child -> {
             child.incrementInDegree();

@@ -34,7 +34,8 @@ import javax.annotation.Nullable;
  *
  * <p>VC is per reader, while MTSV and VH are both per node.
  *
- * <p>Before calling {@link #matchFileChange} or {@link #matchListingChange}, the client <b>must</b>
+ * <p>Before calling {@link #matchFileChange}, {@link #matchFileExistenceChange} or {@link
+ * #matchListingChange}, the client <b>must</b>
  * ensure the following:
  *
  * <ul>
@@ -90,6 +91,13 @@ final class VersionedChanges {
   // but we expect the number of changes per entry to be small.
   private final ConcurrentHashMap<String, int[]> fileChanges = new ConcurrentHashMap<>();
 
+  /**
+   * The subset of {@link #fileChanges} that can change the existence or the type of a file.
+   *
+   * <p>Excludes only the changes that {@link #registerFileContentChangeOnly} registers.
+   */
+  private final ConcurrentHashMap<String, int[]> fileExistenceChanges = new ConcurrentHashMap<>();
+
   /** Contains all the parent directories of {@link #fileChanges} for efficient lookup. */
   private final ConcurrentHashMap<String, int[]> listingChanges = new ConcurrentHashMap<>();
 
@@ -131,6 +139,21 @@ final class VersionedChanges {
   }
 
   /**
+   * Checks for a change to the existence or the type of {@code path} with at least version {@code
+   * validityHorizon}.
+   *
+   * <p>Parameters and return value have the same meaning as {@link #matchFileChange}, but this
+   * method ignores changes that only affect the contents of the file.
+   *
+   * <p>This method is thread safe.
+   */
+  int matchFileExistenceChange(String path, int validityHorizon) {
+    // Finds a version beyond the known validity horizon.
+    return findMinimumVersionGreaterThanOrEqualTo(
+        fileExistenceChanges.get(path), validityHorizon + 1);
+  }
+
+  /**
    * Checks for a change to a listing of {@code path} with at least version {@code validityHorizon}.
    *
    * <p>Parameters and return value have the same meaning as {@link #matchFileChange}, but this
@@ -152,13 +175,15 @@ final class VersionedChanges {
    * <p>This is sufficient for singly-threaded updates.
    */
   void registerFileChange(String path, int version) {
-    insertChange(path, version, fileChanges);
+    insertFileChange(path, version);
     insertChange(getParentDirectory(path), version, listingChanges);
   }
 
   /**
    * Registers an in-place content modification to an existing file whose directory entry (name and
    * type) did not change.
+   *
+   * <p>The only registration that {@link #matchFileExistenceChange} does not see.
    */
   void registerFileContentChangeOnly(String path, int version) {
     insertChange(path, version, fileChanges);
@@ -170,7 +195,7 @@ final class VersionedChanges {
    * existence checks), its own listing, and its parent's directory listing.
    */
   void registerDirectoryPresenceChange(String dirPath, int version) {
-    insertChange(dirPath, version, fileChanges);
+    insertFileChange(dirPath, version);
     insertChange(dirPath, version, listingChanges);
     if (!dirPath.isEmpty()) {
       insertChange(getParentDirectory(dirPath), version, listingChanges);
@@ -183,18 +208,24 @@ final class VersionedChanges {
    * (sound for recursive {@code glob} dependencies).
    */
   void registerFileAndAncestorListingChange(String path, int version) {
-    insertChange(path, version, fileChanges);
+    insertFileChange(path, version);
     String dir = getParentDirectory(path);
     while (true) {
       // Register BOTH file-state (for negative directory existence deps like missing glob
       // prefixes) AND listing-state for every ancestor directory up to the workspace root.
-      insertChange(dir, version, fileChanges);
+      insertFileChange(dir, version);
       insertChange(dir, version, listingChanges);
       if (dir.isEmpty()) {
         break;
       }
       dir = getParentDirectory(dir);
     }
+  }
+
+  /** Registers a change that can affect the contents, the existence and the type of a file. */
+  private void insertFileChange(String path, int version) {
+    insertChange(path, version, fileChanges);
+    insertChange(path, version, fileExistenceChanges);
   }
 
   @VisibleForTesting

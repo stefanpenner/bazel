@@ -53,7 +53,7 @@ import javax.annotation.Nullable;
  * <p>Fixes M2 and C3:
  *
  * <ul>
- *   <li>Every manifest carries {@code formatVersion=2}, an explicit {@code clean=true|false}
+ *   <li>Every manifest carries {@code formatVersion=3}, an explicit {@code clean=true|false}
  *       discriminator, full {@code snapshotDigest}, {@code workspacePrefix}, and a verified {@code
  *       manifestSha256} integrity digest. Truncated or missing-field manifests are rejected.
  *   <li>Upload context is captured in one immutable {@link UploadContext} record along with a
@@ -65,7 +65,7 @@ import javax.annotation.Nullable;
  */
 final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
 
-  private static final String FORMAT_VERSION = "2";
+  private static final String FORMAT_VERSION = "3";
 
   /** Package-private hook for deterministic manifest read I/O failure testing. */
   @FunctionalInterface
@@ -349,7 +349,7 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
       return false;
     }
 
-    // Hold cross-process v5/gc.lock across [consistency check + segment flush -> manifest
+    // Hold cross-process v6/gc.lock across [consistency check + segment flush -> manifest
     // publication -> optional compaction] so concurrent pruning can never delete inv/S before
     // manifest S is durably linked.
     try (LocalDiskFingerprintValueStore.StoreLock ignored =
@@ -678,7 +678,7 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
     }
     try {
 
-      // M2: Require formatVersion=2 and EVERY mandatory identity field (no silent defaults!).
+      // M2: Require formatVersion=3 and EVERY mandatory identity field (no silent defaults!).
       if (!FORMAT_VERSION.equals(props.getProperty("formatVersion"))) {
         return null;
       }

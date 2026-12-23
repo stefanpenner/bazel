@@ -239,7 +239,7 @@ public abstract class RemoteAnalysisCachingOptions extends OptionsBase {
       effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
       help =
           "Minimum number of chunk segment packfiles in --experimental_local_skycache_dir before"
-              + " standalone uploads trigger single-pack compaction under v5/gc.lock. Defaults to"
+              + " standalone uploads trigger single-pack compaction under v6/gc.lock. Defaults to"
               + " 0 (disabled); set to e.g. 2 or 4 in trusted post-land priming pipelines.")
   public abstract int getLocalSkycacheCompactThreshold();
 
@@ -259,10 +259,10 @@ public abstract class RemoteAnalysisCachingOptions extends OptionsBase {
       documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
       effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
       help =
-          "Soft size cap in MiB for v5/chunks/ on standalone uploads. When exceeded, post-upload"
+          "Soft size cap in MiB for v6/chunks/ on standalone uploads. When exceeded, post-upload"
               + " compaction performs mark-and-sweep garbage collection retaining only chunks"
               + " reachable from the live upload (plus the previous upload when available) after"
-              + " durably pruning older manifests under v5/gc.lock. Defaults to 0 (disabled).")
+              + " durably pruning older manifests under v6/gc.lock. Defaults to 0 (disabled).")
   public abstract int getLocalSkycacheMaxChunksMb();
 
   @Option(

@@ -119,6 +119,42 @@ public final class VersionedChangesTest {
   }
 
   @Test
+  public void registerFileContentChangeOnly_keepsExistence() {
+    var changes = new VersionedChanges(ImmutableList.of());
+    changes.registerFileContentChangeOnly("dir/file", 2);
+
+    assertThat(changes.matchFileChange("dir/file", 1)).isEqualTo(2);
+    assertThat(changes.matchFileExistenceChange("dir/file", 1)).isEqualTo(NO_MATCH);
+  }
+
+  @Test
+  public void registerFileChange_changesExistence() {
+    var changes = new VersionedChanges(ImmutableList.of());
+    changes.registerFileChange("dir/file", 2);
+
+    assertThat(changes.matchFileExistenceChange("dir/file", 1)).isEqualTo(2);
+    assertThat(changes.matchFileExistenceChange("dir/file", 2)).isEqualTo(NO_MATCH);
+  }
+
+  @Test
+  public void registerDirectoryPresenceChange_changesExistence() {
+    var changes = new VersionedChanges(ImmutableList.of());
+    changes.registerDirectoryPresenceChange("dir/file", 2);
+
+    assertThat(changes.matchFileExistenceChange("dir/file", 1)).isEqualTo(2);
+  }
+
+  @Test
+  public void registerFileAndAncestorListingChange_changesExistenceOfFileAndAncestors() {
+    var changes = new VersionedChanges(ImmutableList.of());
+    changes.registerFileAndAncestorListingChange("dir/sub/file", 2);
+
+    assertThat(changes.matchFileExistenceChange("dir/sub/file", 1)).isEqualTo(2);
+    assertThat(changes.matchFileExistenceChange("dir/sub", 1))
+        .isEqualTo(changes.matchFileChange("dir/sub", 1));
+  }
+
+  @Test
   public void insertChange_newPath() {
     var changes = new ConcurrentHashMap<String, int[]>();
     VersionedChanges.insertChange("file1.txt", 1, changes);

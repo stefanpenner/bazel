@@ -36,7 +36,18 @@ public sealed interface FileOpNodeOrFuture
 
   /** A non-empty set of filesystem operations. */
   sealed interface FileOpNode extends FileOpNodeOrEmpty
-      permits FileKey, DirectoryListingKey, AbstractNestedFileOpNodes, RemoteFileOpNode {}
+      permits FileKey,
+          FileExistenceKey,
+          DirectoryListingKey,
+          AbstractNestedFileOpNodes,
+          RemoteFileOpNode {}
+
+  /**
+   * A dependency on the existence and type of {@code file}, but not on its contents.
+   *
+   * <p>Only valid if {@code file} is a regular file and no part of its path is a symlink.
+   */
+  record FileExistenceKey(FileKey file) implements FileOpNode {}
 
   /** Empty set of filesystem dependencies. */
   enum EmptyFileOpNode implements FileOpNodeOrEmpty {

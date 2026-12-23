@@ -620,10 +620,12 @@ final class FileDependencyDeserializer {
         throws IOException {
       int nestedCount = codedIn.readInt32();
       int fileCount = codedIn.readInt32();
+      int fileExistenceCount = codedIn.readInt32();
       int listingCount = codedIn.readInt32();
       int sourceCount = codedIn.readInt32();
 
-      var elements = new FileSystemDependencies[nestedCount + fileCount + listingCount];
+      var elements =
+          new FileSystemDependencies[nestedCount + fileCount + fileExistenceCount + listingCount];
       var sources =
           sourceCount > 0 ? new FileDependencies[sourceCount] : NestedDependencies.EMPTY_SOURCES;
       var countdown = new PendingElementCountdown(this.key, elements, sources);
@@ -651,8 +653,19 @@ final class FileDependencyDeserializer {
         }
       }
 
-      int total = nestedAndFileCount + listingCount;
-      for (int i = nestedAndFileCount; i < total; i++) {
+      int listingStart = nestedAndFileCount + fileExistenceCount;
+      for (int i = nestedAndFileCount; i < listingStart; i++) {
+        String key = codedIn.readString();
+        switch (getFileDependencies(key, store)) {
+          case FileDependencies dependencies -> elements[i] = dependencies.existenceOnly();
+          case FutureFileDependencies future -> {
+            countdown.registerPendingElement();
+            executor.addCallback(future, new WaitingForFileExistence(i, countdown));
+          }
+        }
+      }
+
+      for (int i = listingStart; i < elements.length; i++) {
         String key = codedIn.readString();
         switch (getListingDependencies(key, store)) {
           case ListingDependencies dependencies -> elements[i] = dependencies;
@@ -737,6 +750,26 @@ final class FileDependencyDeserializer {
     @Override
     public void onSuccess(FileSystemDependencies dependencies) {
       countdown.setPendingElement(index, dependencies);
+    }
+
+    @Override
+    public void onFailure(Throwable t) {
+      countdown.notifyFailure(t);
+    }
+  }
+
+  private static final class WaitingForFileExistence implements FutureCallback<FileDependencies> {
+    private final int index;
+    private final PendingElementCountdown countdown;
+
+    private WaitingForFileExistence(int index, PendingElementCountdown countdown) {
+      this.index = index;
+      this.countdown = countdown;
+    }
+
+    @Override
+    public void onSuccess(FileDependencies dependencies) {
+      countdown.setPendingElement(index, dependencies.existenceOnly());
     }
 
     @Override

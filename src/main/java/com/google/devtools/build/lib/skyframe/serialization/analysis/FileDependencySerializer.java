@@ -55,6 +55,7 @@ import com.google.devtools.build.lib.skyframe.AbstractNestedFileOpNodes.NestedFi
 import com.google.devtools.build.lib.skyframe.AbstractNestedFileOpNodes.NestedFileOpNodesWithSource;
 import com.google.devtools.build.lib.skyframe.DirectoryListingKey;
 import com.google.devtools.build.lib.skyframe.FileKey;
+import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileExistenceKey;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNode;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.RemoteFileOpNode;
 import com.google.devtools.build.lib.skyframe.serialization.EntryPart;
@@ -250,6 +251,8 @@ final class FileDependencySerializer {
   InvalidationDataInfoOrFuture registerDependency(FileOpNode node) {
     return switch (node) {
       case FileKey file -> registerDependency(file);
+      // The persisted file data is the same. The parent node records how it uses the file.
+      case FileExistenceKey existence -> registerDependency(existence.file());
       case DirectoryListingKey listing -> registerDependency(listing);
       case AbstractNestedFileOpNodes nested -> registerDependency(nested);
       case RemoteFileOpNode remote -> registerDependency(remote);
@@ -964,7 +967,7 @@ final class FileDependencySerializer {
           }
           case RemoteFileOpNode remoteNode -> nodeDependencies.add(registerDependency(remoteNode));
           // Direct leaf files and listings are evaluated by reduce.
-          case FileKey _, DirectoryListingKey _ -> {}
+          case FileKey _, FileExistenceKey _, DirectoryListingKey _ -> {}
         }
       }
       return nodeDependencies;
@@ -990,6 +993,9 @@ final class FileDependencySerializer {
       /** The retained direct file keys, in dependency order. */
       private final List<String> fileKeys;
 
+      /** The retained keys of direct files whose contents do not matter, in dependency order. */
+      private final List<String> fileExistenceKeys;
+
       /** The retained direct listing keys, in dependency order. */
       private final List<String> listingKeys;
 
@@ -1005,6 +1011,7 @@ final class FileDependencySerializer {
           RoaringBitmap union,
           List<NodeInvalidationDataInfo> nodeDependencies,
           List<String> fileKeys,
+          List<String> fileExistenceKeys,
           List<String> listingKeys,
           @Nullable String sourceFileKey,
           boolean hasOpaqueDependencies,
@@ -1012,6 +1019,7 @@ final class FileDependencySerializer {
         this.union = union;
         this.nodeDependencies = nodeDependencies;
         this.fileKeys = fileKeys;
+        this.fileExistenceKeys = fileExistenceKeys;
         this.listingKeys = listingKeys;
         this.sourceFileKey = sourceFileKey;
         this.hasOpaqueDependencies = hasOpaqueDependencies;
@@ -1020,7 +1028,10 @@ final class FileDependencySerializer {
 
       /** Whether any direct file, listing or source leaf was retained. */
       private boolean hasLeaves() {
-        return !fileKeys.isEmpty() || !listingKeys.isEmpty() || sourceFileKey != null;
+        return !fileKeys.isEmpty()
+            || !fileExistenceKeys.isEmpty()
+            || !listingKeys.isEmpty()
+            || sourceFileKey != null;
       }
     }
 
@@ -1057,9 +1068,10 @@ final class FileDependencySerializer {
         }
       }
 
-      // Second walk of node.getAnalysisDependency: Evaluate direct FileKey and DirectoryListingKey
-      // leaves
+      // Second walk of node.getAnalysisDependency: Evaluate direct FileKey, FileExistenceKey and
+      // DirectoryListingKey leaves
       var retainedFileKeys = new ArrayList<String>();
+      var retainedFileExistenceKeys = new ArrayList<String>();
       var retainedListingKeys = new ArrayList<String>();
       for (int i = 0; i < node.analysisDependenciesCount(); i++) {
         switch (node.getAnalysisDependency(i)) {
@@ -1071,6 +1083,19 @@ final class FileDependencySerializer {
                 int id = leafIds.getAnalysisId(fileKey);
                 if (union.checkedAdd(id)) {
                   retainedFileKeys.add(fileInfo.cacheKey());
+                  writeStatusBuilder.add(fileInfo.writeStatus());
+                }
+              }
+            }
+          }
+          case FileExistenceKey existenceKey -> {
+            switch (getSuccessfulFileDataInfo(existenceKey.file())) {
+              // Constant files never change; no invalidation data needed.
+              case ConstantFileData _ -> {}
+              case FileInvalidationDataInfo fileInfo -> {
+                int id = leafIds.getAnalysisId(existenceKey);
+                if (union.checkedAdd(id)) {
+                  retainedFileExistenceKeys.add(fileInfo.cacheKey());
                   writeStatusBuilder.add(fileInfo.writeStatus());
                 }
               }
@@ -1117,6 +1142,7 @@ final class FileDependencySerializer {
           union,
           retainedNodeDependencies,
           retainedFileKeys,
+          retainedFileExistenceKeys,
           retainedListingKeys,
           sourceFileKey,
           hasOpaqueDependencies,
@@ -1159,6 +1185,8 @@ final class FileDependencySerializer {
     private NodeInvalidationDataInfo publish(ReducedDependencies reduced) {
       // File and listing keys were collected in dependency order, so sort them here.
       var sortedFileKeys = reduced.fileKeys.stream().sorted().distinct().toList();
+      var sortedFileExistenceKeys =
+          reduced.fileExistenceKeys.stream().sorted().distinct().toList();
       var sortedListingKeys = reduced.listingKeys.stream().sorted().distinct().toList();
       // Node dependencies are already ordered by NODE_DEPENDENCY_COMPARATOR, and that order alone
       // would be canonical with the Phase 2 key deduplication, except for RemoteFileOpNode. A
@@ -1183,6 +1211,7 @@ final class FileDependencySerializer {
           computeNodeBytes(
               sortedNodeDependencies,
               sortedFileKeys,
+              sortedFileExistenceKeys,
               sortedListingKeys,
               reduced.sourceFileKey,
               recorder);
@@ -1332,16 +1361,20 @@ final class FileDependencySerializer {
    *
    * <p>Logically, a node is a set of string file or listing keys, as described at {@link
    * FileInvalidationData} and {@link DirectoryListingInvalidationData}, respectively, and a set of
-   * {@link NestedFileOpNodes} fingerprints. Its byte representation is specified as follows.
+   * {@link NestedFileOpNodes} fingerprints. A file key is a <i>file existence key</i> if only the
+   * existence and the type of the file matter to the node, and not the contents. Its byte
+   * representation is specified as follows.
    *
    * <ol>
    *   <li>The count of nested nodes, as a proto-encoded int.
    *   <li>The count of file keys, as a proto-encoded int.
+   *   <li>The count of file existence keys, as a proto-encoded int.
    *   <li>The count of listing keys, as a proto-encoded int.
    *   <li>A proto-encoded boolean, true if a source file key is present and false otherwise.
    *   <li>Sorted and deduplicated, fingerprints of the {@link NestedFileOpNodes} byte
    *       representations.
    *   <li>Sorted and deduplicated, proto-encoded strings of the file keys.
+   *   <li>Sorted and deduplicated, proto-encoded strings of the file existence keys.
    *   <li>Sorted and deduplicated, proto-encoded strings of the listing keys.
    *   <li>Proto-encoded string of the source file key, if applicable.
    * </ol>
@@ -1352,6 +1385,7 @@ final class FileDependencySerializer {
   static byte[] computeNodeBytes(
       Collection<PackedFingerprint> nodeDependencyFingerprints,
       Collection<String> fileKeys,
+      Collection<String> fileExistenceKeys,
       Collection<String> listingKeys,
       @Nullable String sourceFileKey,
       @Nullable ProfileRecorder recorder) {
@@ -1366,6 +1400,7 @@ final class FileDependencySerializer {
 
       codedOut.writeInt32NoTag(nodeDependencyFingerprints.size());
       codedOut.writeInt32NoTag(fileKeys.size());
+      codedOut.writeInt32NoTag(fileExistenceKeys.size());
       codedOut.writeInt32NoTag(listingKeys.size());
       codedOut.writeBoolNoTag(sourceFileKey != null);
 
@@ -1385,6 +1420,15 @@ final class FileDependencySerializer {
       if (recorder != null) {
         recorder.pushLocation(NodeValuePart.FILE_KEYS);
         recorder.recordBytesAndPopLocation(startFileKeyBytes, codedOut);
+      }
+
+      int startFileExistenceKeyBytes = codedOut.getTotalBytesWritten();
+      for (String key : fileExistenceKeys) {
+        codedOut.writeStringNoTag(key);
+      }
+      if (recorder != null) {
+        recorder.pushLocation(NodeValuePart.FILE_EXISTENCE_KEYS);
+        recorder.recordBytesAndPopLocation(startFileExistenceKeyBytes, codedOut);
       }
 
       int startListingKeyBytes = codedOut.getTotalBytesWritten();

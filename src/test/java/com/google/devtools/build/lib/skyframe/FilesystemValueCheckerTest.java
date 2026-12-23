@@ -103,6 +103,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 import org.junit.After;
@@ -1232,6 +1233,61 @@ public final class FilesystemValueCheckerTest {
     assertThat(modifiedOutputsCaptor.getAllValues())
         .containsExactlyElementsIn(
             reportFirst ? ImmutableList.of(tree1File) : ImmutableList.of(tree2File, tree2));
+  }
+
+  @Test
+  public void getDirtyActionValues_statsWithAtMostNumThreads() throws Exception {
+    int numThreads = 2;
+    // Enough actions to fill more than numThreads shards.
+    var actionValues = ImmutableMap.<SkyKey, Delta>builder();
+    for (int i = 0; i < 100; i++) {
+      Artifact output = createDerivedArtifact("out" + i);
+      FileSystemUtils.writeContentAsLatin1(output.getPath(), "content");
+      actionValues.put(
+          ActionLookupData.create(ACTION_LOOKUP_KEY, i),
+          Delta.justNew(
+              actionValue(
+                  new TestAction(
+                      () -> {},
+                      NestedSetBuilder.emptySet(Order.STABLE_ORDER),
+                      ImmutableSet.of(output)))));
+    }
+    differencer.inject(actionValues.buildOrThrow());
+    evaluate();
+
+    BatchStat delegate = BatchStatMode.ENABLED.getBatchStat(fs);
+    var activeStats = new AtomicInteger();
+    var maxActiveStats = new AtomicInteger();
+    var tooManyActiveStats = new CountDownLatch(numThreads + 1);
+    BatchStat blockingStat =
+        paths -> {
+          maxActiveStats.accumulateAndGet(activeStats.incrementAndGet(), Math::max);
+          tooManyActiveStats.countDown();
+          try {
+            // Holds the first calls until one call too many arrives. Without such a call, the wait
+            // times out.
+            tooManyActiveStats.await(1, SECONDS);
+            return delegate.batchStat(paths);
+          } finally {
+            activeStats.decrementAndGet();
+          }
+        };
+
+    Collection<SkyKey> dirtyActionKeys =
+        new FilesystemValueChecker(
+                /* tsgm= */ null,
+                SyscallCache.NO_CACHE,
+                XattrProviderOverrider.NO_OVERRIDE,
+                numThreads)
+            .getDirtyActionValues(
+                evaluator.getValues(),
+                blockingStat,
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                OutputChecker.TRUST_LOCAL_ONLY,
+                mockModifiedOutputsReceiver);
+
+    assertThat(dirtyActionKeys).isEmpty();
+    assertThat(maxActiveStats.get()).isAtMost(numThreads);
   }
 
   @Test

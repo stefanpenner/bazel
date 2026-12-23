@@ -31,6 +31,7 @@ import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.actions.ActionLookupKey;
+import com.google.devtools.build.lib.actions.FileValue;
 import com.google.devtools.build.lib.analysis.ConfiguredTarget;
 import com.google.devtools.build.lib.buildtool.util.BuildIntegrationTestCase;
 import com.google.devtools.build.lib.cmdline.Label;
@@ -45,10 +46,15 @@ import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.DirectoryListingKey;
 import com.google.devtools.build.lib.skyframe.FileKey;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture;
+import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileExistenceKey;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNode;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FileOpNodeOrEmpty;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.FutureFileOpNode;
 import com.google.devtools.build.lib.skyframe.FileOpNodeOrFuture.RemoteFileOpNode;
+import com.google.devtools.build.lib.skyframe.SkyFunctions;
+import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.Root;
+import com.google.devtools.build.lib.vfs.RootedPath;
 import com.google.devtools.build.skyframe.InMemoryGraph;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
@@ -193,8 +199,8 @@ public final class FileOpNodeMemoizingLookupTest extends BuildIntegrationTestCas
           var sources = new HashSet<FileKey>();
           flattenNodeOrEmpty(node, nodes, sources, new HashSet<>());
           assertWithMessage("for key=%s", lookupKey)
-              .that(nodes)
-              .isEqualTo(collectTransitiveFileOpNodes(graph, lookupKey));
+              .that(withoutCoveredExistence(nodes))
+              .isEqualTo(withoutCoveredExistence(collectTransitiveFileOpNodes(graph, lookupKey)));
           return null;
         };
     FileOpNodeOrFuture nodeOrFuture = fileOpDataMap.computeNode(lookupKey);
@@ -229,7 +235,12 @@ public final class FileOpNodeMemoizingLookupTest extends BuildIntegrationTestCas
           nodes.addAll(sources);
           // Sources may be an overapproximation by design. In this particular case, it happens to
           // be an exact match, but that could conceivably change with code changes.
-          assertBuilder.that(nodes).containsAtLeastElementsIn(realFileDeps);
+          for (FileOpNode dep : realFileDeps) {
+            if (dep instanceof FileExistenceKey existence && nodes.contains(existence.file())) {
+              continue;
+            }
+            assertBuilder.that(nodes).contains(dep);
+          }
           return null;
         };
     // Note, that this looks up the incrementality data for the action by its ActionLookupKey.
@@ -273,6 +284,7 @@ public final class FileOpNodeMemoizingLookupTest extends BuildIntegrationTestCas
     }
     switch (node) {
       case FileKey file -> nodes.add(file);
+      case FileExistenceKey existence -> nodes.add(existence);
       case DirectoryListingKey directory -> nodes.add(directory);
       case RemoteFileOpNode remote -> nodes.add(remote);
       case NestedFileOpNodes nested -> {
@@ -310,8 +322,94 @@ public final class FileOpNodeMemoizingLookupTest extends BuildIntegrationTestCas
       return;
     }
     for (SkyKey dep : graph.getIfPresent(key).getDirectDeps()) {
+      if (key.functionName().equals(SkyFunctions.PACKAGE_LOOKUP)
+          && dep instanceof FileKey file
+          && graph.getIfPresent(file).getValue() instanceof FileValue value
+          && value.isFile()
+          && value.realRootedPath(file.argument()).equals(file.argument())) {
+        // Without symlinks on the path, a package lookup reads only the type of a BUILD file.
+        nodes.add(new FileExistenceKey(file));
+        continue;
+      }
       collectTransitiveFileOpNodes(graph, dep, visited, nodes);
     }
+  }
+
+  /** Removes the existence keys of files whose contents are also in {@code nodes}. */
+  private static ImmutableSet<FileOpNode> withoutCoveredExistence(Set<FileOpNode> nodes) {
+    return nodes.stream()
+        .filter(
+            node ->
+                !(node instanceof FileExistenceKey existence && nodes.contains(existence.file())))
+        .collect(toImmutableSet());
+  }
+
+  /** The file operations of {@code //a:x}, which globs over {@code a/sub}. */
+  private Set<FileOpNode> globbingPackageNodes() throws Exception {
+    write("a/BUILD", genrule("x", "glob(['**'])"));
+    write("a/a.txt", "a");
+    buildTarget("//a:x");
+    InMemoryGraph graph = getSkyframeExecutor().getEvaluator().getInMemoryGraph();
+    var lookup = newLookup(graph);
+    var node =
+        switch (lookup.computeNode(getConfiguredTarget("//a:x").getLookupKey())) {
+          case FileOpNodeOrEmpty immediate -> immediate;
+          case FutureFileOpNode future -> future.get();
+        };
+    var nodes = new HashSet<FileOpNode>();
+    flattenNodeOrEmpty(node, nodes, /* sources= */ new HashSet<>(), new HashSet<>());
+    return nodes;
+  }
+
+  private FileOpNodeMemoizingLookup newLookup(InMemoryGraph graph) {
+    return new FileOpNodeMemoizingLookup(
+        new SafeExecutorOwner(forkJoinPool),
+        graph,
+        ImmutableSet.of(),
+        /* shouldDiscardMemory= */ false,
+        /* referencedPackages= */ null);
+  }
+
+  private FileKey workspaceFile(String path) {
+    return FileKey.create(
+        RootedPath.toRootedPath(Root.fromPath(getWorkspace()), getWorkspace().getRelative(path)));
+  }
+
+  @Test
+  public void packageLookup_regularBuildFile_dependsOnExistence() throws Exception {
+    write("a/sub/BUILD", genrule("y", "[]"));
+
+    Set<FileOpNode> nodes = globbingPackageNodes();
+
+    assertThat(nodes).contains(new FileExistenceKey(workspaceFile("a/sub/BUILD")));
+    assertThat(nodes).doesNotContain(workspaceFile("a/sub/BUILD"));
+    // The lookup of a missing file must see any change.
+    assertThat(nodes).contains(workspaceFile("a/sub/BUILD.bazel"));
+    // A package reads its own BUILD file.
+    assertThat(nodes).contains(workspaceFile("a/BUILD"));
+  }
+
+  @Test
+  public void packageLookup_symlinkBuildFile_dependsOnContents() throws Exception {
+    write("a/sub/real", genrule("y", "[]"));
+    getWorkspace().getRelative("a/sub/BUILD").createSymbolicLink(PathFragment.create("real"));
+
+    Set<FileOpNode> nodes = globbingPackageNodes();
+
+    assertThat(nodes).contains(workspaceFile("a/sub/BUILD"));
+    assertThat(nodes).doesNotContain(new FileExistenceKey(workspaceFile("a/sub/BUILD")));
+  }
+
+  @Test
+  public void packageLookup_buildFileInSymlinkedDirectory_dependsOnContents() throws Exception {
+    write("real/BUILD", genrule("y", "[]"));
+    write("a/a.txt", "a");
+    getWorkspace().getRelative("a/sub").createSymbolicLink(PathFragment.create("../real"));
+
+    Set<FileOpNode> nodes = globbingPackageNodes();
+
+    assertThat(nodes).contains(workspaceFile("a/sub/BUILD"));
+    assertThat(nodes).doesNotContain(new FileExistenceKey(workspaceFile("a/sub/BUILD")));
   }
 
   @Test

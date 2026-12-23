@@ -55,6 +55,17 @@ abstract sealed class FileDependencies
    */
   abstract int findEarliestMatch(VersionedChanges changes, int validityHorizon);
 
+  /**
+   * Returns a view of this instance that ignores changes to the contents of the file.
+   *
+   * <p>The view still matches if the file is added, deleted or changes type, and it has the same
+   * {@link AvailableFileDependencies#getDependency} instances. An instance that has no such view,
+   * for example because it goes through a symlink, returns itself.
+   */
+  FileDependencies existenceOnly() {
+    return this;
+  }
+
   // non-sealed for test fakes
   abstract static non-sealed class AvailableFileDependencies extends FileDependencies {
     abstract int getDependencyCount();
@@ -165,6 +176,11 @@ abstract sealed class FileDependencies
     }
 
     @Override
+    FileDependencies existenceOnly() {
+      return new ExistenceOnly(this);
+    }
+
+    @Override
     int getDependencyCount() {
       return 0;
     }
@@ -211,6 +227,11 @@ abstract sealed class FileDependencies
     }
 
     @Override
+    FileDependencies existenceOnly() {
+      return new ExistenceOnly(this);
+    }
+
+    @Override
     int getDependencyCount() {
       return 1;
     }
@@ -239,6 +260,50 @@ abstract sealed class FileDependencies
           .add("resolvedPath", resolvedPath)
           .add("dependency", dependency)
           .toString();
+    }
+  }
+
+  /** See {@link #existenceOnly}. */
+  private static final class ExistenceOnly extends AvailableFileDependencies {
+    private final AvailableFileDependencies file;
+
+    private ExistenceOnly(AvailableFileDependencies file) {
+      this.file = file;
+    }
+
+    @Override
+    public boolean isMissingData() {
+      return false;
+    }
+
+    @Override
+    int findEarliestMatch(VersionedChanges changes, int validityHorizon) {
+      return changes.matchFileExistenceChange(file.resolvedPath(), validityHorizon);
+    }
+
+    @Override
+    int getDependencyCount() {
+      return file.getDependencyCount();
+    }
+
+    @Override
+    AvailableFileDependencies getDependency(int index) {
+      return file.getDependency(index);
+    }
+
+    @Override
+    String resolvedPath() {
+      return file.resolvedPath();
+    }
+
+    @Override
+    ImmutableList<String> getAllResolvedPathsForTesting() {
+      return file.getAllResolvedPathsForTesting();
+    }
+
+    @Override
+    public String toString() {
+      return toStringHelper(this).add("file", file).toString();
     }
   }
 

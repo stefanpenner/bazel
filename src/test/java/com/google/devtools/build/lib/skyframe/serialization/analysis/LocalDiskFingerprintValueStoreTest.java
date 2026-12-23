@@ -198,9 +198,9 @@ public final class LocalDiskFingerprintValueStoreTest {
       s1.flushAllSegments();
       assertThat(s2.put(raceKey, "value-B".getBytes(UTF_8)).get()).isTrue();
       s2.flushAllSegments();
-      try (Stream<Path> srcSegs = Files.list(segSrcDir.resolve("v5/chunks"))) {
+      try (Stream<Path> srcSegs = Files.list(segSrcDir.resolve("v6/chunks"))) {
         Path externalSeg = srcSegs.findFirst().orElseThrow();
-        Files.copy(externalSeg, cacheDir3.resolve("v5/chunks").resolve(externalSeg.getFileName()));
+        Files.copy(externalSeg, cacheDir3.resolve("v6/chunks").resolve(externalSeg.getFileName()));
       }
     }
     try (LocalDiskFingerprintValueStore reader = new LocalDiskFingerprintValueStore(cacheDir3)) {
@@ -266,7 +266,7 @@ public final class LocalDiskFingerprintValueStoreTest {
     // Properties.load), invalid boolean ("yes") on a complete manifest with all mandatory fields,
     // and truncated garbage.
     Path metaDir = storeRoot.resolve("metadata");
-    Files.writeString(metaDir.resolve("bad-unicode.manifest"), "formatVersion=2\nk=\\u" + "ZZZZ\n");
+    Files.writeString(metaDir.resolve("bad-unicode.manifest"), "formatVersion=3\nk=\\u" + "ZZZZ\n");
     String validManifestContent;
     try (var files = Files.list(metaDir)) {
       Path validManifest =
@@ -279,7 +279,7 @@ public final class LocalDiskFingerprintValueStoreTest {
     Files.writeString(
         metaDir.resolve("bad-bool.manifest"),
         validManifestContent.replace("clean=true", "clean=yes"));
-    Files.writeString(metaDir.resolve("truncated.manifest"), "formatVersion=2\n");
+    Files.writeString(metaDir.resolve("truncated.manifest"), "formatVersion=3\n");
 
     // Only the single valid manifest should be listed; bad-bool, bad-unicode, and truncated are
     // all skipped cleanly.
@@ -336,7 +336,7 @@ public final class LocalDiskFingerprintValueStoreTest {
         assertThat(emptyRo.getRawBytesOrNull(chunkKey.toBytes())).isNull();
         assertThat(emptyRo.scopedInvalidationStore(snap, true).get(invKey).get()).isNull();
       }
-      assertThat(Files.exists(emptyBaseDir.resolve("v5"))).isFalse();
+      assertThat(Files.exists(emptyBaseDir.resolve("v6"))).isFalse();
 
       // Non-existent base dir also opens cleanly in read-only mode without creating directories.
       Path nonexistent = emptyBaseDir.resolve("never_created");
@@ -387,13 +387,13 @@ public final class LocalDiskFingerprintValueStoreTest {
         assertThat(layered.get(baseKey).get()).isEqualTo(baseVal);
         assertThat(layered.scopedInvalidationStore(snap, true).get(key("inv-base")).get())
             .isEqualTo("inv-val".getBytes(UTF_8));
-        // Reading base invalidation namespace must NOT create an empty dir in localDir/v5/inv.
-        assertThat(Files.exists(localDir.resolve("v5/inv").resolve(snap))).isFalse();
+        // Reading base invalidation namespace must NOT create an empty dir in localDir/v6/inv.
+        assertThat(Files.exists(localDir.resolve("v6/inv").resolve(snap))).isFalse();
 
         // 2. Writing an identical entry already present in baseDir deduplicates (no write to local).
         assertThat(layered.put(baseKey, baseVal).get()).isFalse();
         layered.flushAllSegments();
-        try (Stream<Path> localSegs = Files.list(localDir.resolve("v5/chunks"))) {
+        try (Stream<Path> localSegs = Files.list(localDir.resolve("v6/chunks"))) {
           assertThat(localSegs.toList()).isEmpty();
         }
 
@@ -439,8 +439,8 @@ public final class LocalDiskFingerprintValueStoreTest {
   @Test
   public void layeredMetadata_readsReadOnlyBaseAndSelectsBestBaselineAcrossLayers()
       throws Exception {
-    Path baseRoot = tempFolder.newFolder("meta_base").toPath().resolve("v5");
-    Path localRoot = tempFolder.newFolder("meta_local").toPath().resolve("v5");
+    Path baseRoot = tempFolder.newFolder("meta_base").toPath().resolve("v6");
+    Path localRoot = tempFolder.newFolder("meta_local").toPath().resolve("v6");
     String extHash = "3333333333333333333333333333333333333333333333333333333333333333";
     String mergedCommit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     String branchCommit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -527,37 +527,37 @@ public final class LocalDiskFingerprintValueStoreTest {
         () -> LocalDiskFingerprintValueStore.openLayered(baseDir, baseDir.resolve("delta")));
     assertThrows(
         IOException.class,
-        () -> LocalDiskFingerprintValueStore.openLayered(baseDir.resolve("v5"), baseDir));
+        () -> LocalDiskFingerprintValueStore.openLayered(baseDir.resolve("v6"), baseDir));
 
     // 2. Symlinked local/v5 -> base/v5 rejected before any writes.
     Path symLocal1 = tempFolder.newFolder("iso_sym1").toPath();
-    Files.createSymbolicLink(symLocal1.resolve("v5"), baseDir.resolve("v5"));
+    Files.createSymbolicLink(symLocal1.resolve("v6"), baseDir.resolve("v6"));
     assertThrows(
         IOException.class, () -> LocalDiskFingerprintValueStore.openLayered(baseDir, symLocal1));
 
-    // 3. Symlinked local/v5/tmp -> base/v5/tmp rejected.
+    // 3. Symlinked local/v6/tmp -> base/v6/tmp rejected.
     Path symLocal2 = tempFolder.newFolder("iso_sym2").toPath();
-    Files.createDirectories(symLocal2.resolve("v5"));
-    Files.createSymbolicLink(symLocal2.resolve("v5/tmp"), baseDir.resolve("v5/tmp"));
+    Files.createDirectories(symLocal2.resolve("v6"));
+    Files.createSymbolicLink(symLocal2.resolve("v6/tmp"), baseDir.resolve("v6/tmp"));
     assertThrows(
         IOException.class, () -> LocalDiskFingerprintValueStore.openLayered(baseDir, symLocal2));
 
-    // 4. Symlinked local/v5/metadata -> base/v5/metadata rejected by metadata store.
+    // 4. Symlinked local/v6/metadata -> base/v6/metadata rejected by metadata store.
     Path symLocal3 = tempFolder.newFolder("iso_sym3").toPath();
     try (LocalDiskFingerprintValueStore localStore =
         LocalDiskFingerprintValueStore.openLayered(baseDir, symLocal3)) {
       Files.createSymbolicLink(
-          localStore.getV2Root().resolve("metadata"), baseDir.resolve("v5/metadata"));
+          localStore.getV2Root().resolve("metadata"), baseDir.resolve("v6/metadata"));
       assertThrows(
           IOException.class,
           () ->
               new LocalSkycacheMetadataStore(
                   localStore.getV2Root(), localStore.getCanonicalCacheDir(), baseDir));
 
-      // 5. Snapshot-scoped symlink local/v5/inv/<snap> -> base/v5/inv rejected BEFORE staging!
+      // 5. Snapshot-scoped symlink local/v6/inv/<snap> -> base/v6/inv rejected BEFORE staging!
       String snap = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
       Files.createSymbolicLink(
-          localStore.getV2Root().resolve("inv").resolve(snap), baseDir.resolve("v5/inv"));
+          localStore.getV2Root().resolve("inv").resolve(snap), baseDir.resolve("v6/inv"));
       FingerprintValueStore inv = localStore.scopedInvalidationStore(snap, false);
       ExecutionException symPutEx =
           assertThrows(
@@ -566,11 +566,11 @@ public final class LocalDiskFingerprintValueStoreTest {
       assertThat(symPutEx).hasCauseThat().isInstanceOf(IOException.class);
       localStore.abortAllStaging();
 
-      // 6. Post-open symlink replacement of local/v5/chunks -> base/v5/chunks rejected on
+      // 6. Post-open symlink replacement of local/v6/chunks -> base/v6/chunks rejected on
       // validateWritableDirectories() and flush.
       Path chunksPath = localStore.getV2Root().resolve("chunks");
       Files.delete(chunksPath);
-      Files.createSymbolicLink(chunksPath, baseDir.resolve("v5/chunks"));
+      Files.createSymbolicLink(chunksPath, baseDir.resolve("v6/chunks"));
       assertThrows(IOException.class, localStore::validateWritableDirectories);
     }
   }
@@ -782,7 +782,7 @@ public final class LocalDiskFingerprintValueStoreTest {
           .isTrue();
 
       // Roll back seg2 in-place while preserving rollbackBase's dir inode, v5 inode, and store.id!
-      Files.delete(rollbackBase.resolve("v5/chunks").resolve(seg2));
+      Files.delete(rollbackBase.resolve("v6/chunks").resolve(seg2));
       persistentLayered.refreshChunks();
       assertThat(persistentLayered.getBaseLoadedChunkSegmentNames()).containsExactly(seg1);
       assertThat(persistentLayered.getRawBytesOrNull(key("rb-k2").toBytes())).isNull();
@@ -847,7 +847,7 @@ public final class LocalDiskFingerprintValueStoreTest {
       primer.flushAllSegments();
     }
     // Remove store.id to simulate a pre-store.id legacy base directory.
-    Files.delete(legacyBase.resolve("v5").resolve(LocalDiskFingerprintValueStore.STORE_ID_FILENAME));
+    Files.delete(legacyBase.resolve("v6").resolve(LocalDiskFingerprintValueStore.STORE_ID_FILENAME));
 
     try (LocalDiskFingerprintValueStore layered =
         LocalDiskFingerprintValueStore.openLayered(legacyBase, localDir)) {
@@ -860,7 +860,7 @@ public final class LocalDiskFingerprintValueStoreTest {
       // Matching write writes a self-contained copy into localDir instead of deduplicating.
       assertThat(layered.put(k, val).get()).isTrue();
       layered.flushAllSegments();
-      try (Stream<Path> localSegs = Files.list(localDir.resolve("v5/chunks"))) {
+      try (Stream<Path> localSegs = Files.list(localDir.resolve("v6/chunks"))) {
         assertThat(localSegs.toList()).hasSize(1);
       }
     }
@@ -899,7 +899,7 @@ public final class LocalDiskFingerprintValueStoreTest {
     }
 
     long packBytes;
-    try (Stream<Path> segs = Files.list(cacheDir.resolve("v5/chunks"))) {
+    try (Stream<Path> segs = Files.list(cacheDir.resolve("v6/chunks"))) {
       List<Path> list = segs.toList();
       assertThat(list).hasSize(1);
       packBytes = Files.size(list.get(0));
@@ -968,11 +968,11 @@ public final class LocalDiskFingerprintValueStoreTest {
       assertThat(stats.invDirsPruned()).isEqualTo(2);
 
       // Verify single packfile on disk and all chunks + retained inv records intact.
-      try (Stream<Path> segs = Files.list(cacheDir.resolve("v5/chunks"))) {
+      try (Stream<Path> segs = Files.list(cacheDir.resolve("v6/chunks"))) {
         assertThat(segs.toList()).hasSize(1);
       }
-      assertThat(Files.exists(cacheDir.resolve("v5/inv").resolve(snap1))).isFalse();
-      assertThat(Files.exists(cacheDir.resolve("v5/inv").resolve(snap2))).isFalse();
+      assertThat(Files.exists(cacheDir.resolve("v6/inv").resolve(snap1))).isFalse();
+      assertThat(Files.exists(cacheDir.resolve("v6/inv").resolve(snap2))).isFalse();
       assertThat(store.get(key("k-shared")).get()).isEqualTo("same".getBytes(UTF_8));
       assertThat(store.get(key("k-1")).get()).isEqualTo("v1".getBytes(UTF_8));
       assertThat(store.get(key("k-2")).get()).isEqualTo("v2".getBytes(UTF_8));
@@ -992,14 +992,14 @@ public final class LocalDiskFingerprintValueStoreTest {
       w1.flushAllSegments();
       assertThat(w2.put(key("dup"), "beta!".getBytes(UTF_8)).get()).isTrue();
       w2.flushAllSegments();
-      try (Stream<Path> srcSegs = Files.list(conflictSrcDir.resolve("v5/chunks"))) {
+      try (Stream<Path> srcSegs = Files.list(conflictSrcDir.resolve("v6/chunks"))) {
         Path externalSeg = srcSegs.findFirst().orElseThrow();
         Files.copy(
-            externalSeg, conflictDir.resolve("v5/chunks").resolve(externalSeg.getFileName()));
+            externalSeg, conflictDir.resolve("v6/chunks").resolve(externalSeg.getFileName()));
       }
       w1.refreshChunks();
       assertThrows(IOException.class, () -> w1.compact(null, 0));
-      try (Stream<Path> segs = Files.list(conflictDir.resolve("v5/chunks"))) {
+      try (Stream<Path> segs = Files.list(conflictDir.resolve("v6/chunks"))) {
         assertThat(segs.toList()).hasSize(2);
       }
     }
@@ -1017,9 +1017,9 @@ public final class LocalDiskFingerprintValueStoreTest {
       assertThat(s2.put(key("only-2"), "v2".getBytes(UTF_8)).get()).isTrue();
       s2.flushAllSegments();
 
-      try (Stream<Path> srcSegs = Files.list(dupMergeSrc.resolve("v5/chunks"))) {
+      try (Stream<Path> srcSegs = Files.list(dupMergeSrc.resolve("v6/chunks"))) {
         Path extSeg = srcSegs.findFirst().orElseThrow();
-        Files.copy(extSeg, dupMergeDir.resolve("v5/chunks").resolve(extSeg.getFileName()));
+        Files.copy(extSeg, dupMergeDir.resolve("v6/chunks").resolve(extSeg.getFileName()));
       }
       s1.refreshChunks();
       assertThat(s1.getLoadedChunkSegmentNames()).hasSize(2);
@@ -1105,7 +1105,7 @@ public final class LocalDiskFingerprintValueStoreTest {
       store.flushAllSegments();
       publishManifest(meta, snap1, c1, extHash, "cfg-1");
       Path unreadable = store.getV2Root().resolve("metadata").resolve("unreadable.manifest");
-      Files.writeString(unreadable, "formatVersion=2\n");
+      Files.writeString(unreadable, "formatVersion=3\n");
       LocalSkycacheMetadataStore.setManifestInputOpenerForTesting(
           p -> {
             if (p.equals(unreadable)) {
@@ -1158,7 +1158,7 @@ public final class LocalDiskFingerprintValueStoreTest {
                   .get())
           .isFalse();
 
-      // Compactor B publishes a newer baseline snap2 and prunes snap1 (deleting v5/inv/<snap1>).
+      // Compactor B publishes a newer baseline snap2 and prunes snap1 (deleting v6/inv/<snap1>).
       Thread.sleep(5);
       assertThat(
               compactorB
@@ -1248,7 +1248,7 @@ public final class LocalDiskFingerprintValueStoreTest {
       // Deduplicates against base segment.
       assertThat(layered.put(key("dedup-k"), "shared-val".getBytes(UTF_8)).get()).isFalse();
       // Delete base segment out from under layered store before flush.
-      try (Stream<Path> s = Files.list(baseDir2.resolve("v5/chunks"))) {
+      try (Stream<Path> s = Files.list(baseDir2.resolve("v6/chunks"))) {
         for (Path p : s.toList()) {
           Files.delete(p);
         }
@@ -1433,7 +1433,7 @@ public final class LocalDiskFingerprintValueStoreTest {
   @Test
   public void corruptedStagedPayloadRejectedBeforeRename() throws Exception {
     // Regression test for P1.4: flipping a payload byte in a staged temporary pack before flush
-    // must be caught by block/value CRC verification and never enter v5/chunks/.
+    // must be caught by block/value CRC verification and never enter v6/chunks/.
     Path cacheDir = tempFolder.newFolder("v5_p1_4_corrupt_staged").toPath();
     byte[] incompressible = new byte[65537];
     new java.util.Random(42L).nextBytes(incompressible);
@@ -1452,7 +1452,7 @@ public final class LocalDiskFingerprintValueStoreTest {
       Files.write(tmpPack, raw);
 
       assertThrows(IOException.class, store::flushAllSegments);
-      // Verify nothing was renamed into v5/chunks/ and staging temp was cleaned up.
+      // Verify nothing was renamed into v6/chunks/ and staging temp was cleaned up.
       try (Stream<Path> s = Files.list(store.getV2Root().resolve("chunks"))) {
         assertThat(s.toList()).isEmpty();
       }
@@ -1626,7 +1626,7 @@ public final class LocalDiskFingerprintValueStoreTest {
       }
 
       // 2. Successful single-segment GC shrinks 1 oversized pack -> 1 small pack, drops dead-k,
-      //    keeps shared-k + snap2-k, prunes snap1 AND cfg-2 manifests, and deletes v5/inv/<snap1>!
+      //    keeps shared-k + snap2-k, prunes snap1 AND cfg-2 manifests, and deletes v6/inv/<snap1>!
       LocalDiskFingerprintValueStore.CompactionStats stats =
           store.compactWithLiveChunkGc(meta, m2Id, 2);
       assertThat(stats.chunksRewritten()).isTrue();
@@ -1809,7 +1809,7 @@ public final class LocalDiskFingerprintValueStoreTest {
     Thread.sleep(5);
 
     // JVM 3 opens fresh (zero in-memory history!), publishes s3, and runs GC (retain=2).
-    // Durable v5/live/<id>.keys MUST preserve BOTH s3 AND s2 across restarts while sweeping s1!
+    // Durable v6/live/<id>.keys MUST preserve BOTH s3 AND s2 across restarts while sweeping s1!
     String m3;
     try (LocalDiskFingerprintValueStore jvm3 = new LocalDiskFingerprintValueStore(cacheDir)) {
       LocalSkycacheMetadataStore meta3 = new LocalSkycacheMetadataStore(jvm3.getV2Root());
@@ -1879,7 +1879,7 @@ public final class LocalDiskFingerprintValueStoreTest {
     }
 
     // Flip a byte inside the committed payload block at offset 0 (leaving index & footer intact!).
-    Path chunksDir = cacheDir.resolve("v5").resolve("chunks");
+    Path chunksDir = cacheDir.resolve("v6").resolve("chunks");
     Path segPath;
     try (Stream<Path> s = Files.list(chunksDir)) {
       segPath = s.filter(p -> p.getFileName().toString().endsWith(".pack")).findFirst().orElseThrow();
@@ -1984,7 +1984,7 @@ public final class LocalDiskFingerprintValueStoreTest {
         assertThat(populator.put(key("k-stale"), "v".getBytes(UTF_8)).get()).isTrue();
         populator.flushAllSegments();
       }
-      Files.delete(staleBaseDir.resolve("v5").resolve("gc.lock"));
+      Files.delete(staleBaseDir.resolve("v6").resolve("gc.lock"));
       // Cached loadedSegmentCount() is still 0, but fresh disk check MUST detect populated store
       // and fail closed!
       IOException ex = assertThrows(IOException.class, staleRo::acquireSharedStoreLock);
@@ -2001,7 +2001,7 @@ public final class LocalDiskFingerprintValueStoreTest {
     }
 
     // Injected attribute I/O failure on gc.lock must also fail closed.
-    Path gcLockPath = baseDir.resolve("v5").resolve("gc.lock");
+    Path gcLockPath = baseDir.resolve("v6").resolve("gc.lock");
     LocalDiskFingerprintValueStore.setDirectoryAttributeReaderForTesting(
         p -> {
           if (p.equals(gcLockPath)) {
@@ -2031,7 +2031,7 @@ public final class LocalDiskFingerprintValueStoreTest {
 
     try (LocalDiskFingerprintValueStore store = new LocalDiskFingerprintValueStore(cacheDir)) {
       LocalSkycacheMetadataStore meta = new LocalSkycacheMetadataStore(store.getV2Root());
-      // Place foreign files in v5/live/ AND v5/inv/ to verify pruning never deletes user files.
+      // Place foreign files in v6/live/ AND v6/inv/ to verify pruning never deletes user files.
       Path foreignKeyFile = store.getV2Root().resolve("live").resolve("backup.keys");
       Files.writeString(foreignKeyFile, "foreign-user-file");
       Path foreignInvDir = store.getV2Root().resolve("inv").resolve("backup");
@@ -2075,7 +2075,7 @@ public final class LocalDiskFingerprintValueStoreTest {
       }
 
       // 2. Exercise compactThreshold=0 across 4 DISTINCT snapshots with deduplicated chunks:
-      //    manifests, v5/live/*.keys, AND v5/inv/<snap> MUST ALL be bounded to 2 while preserving
+      //    manifests, v6/live/*.keys, AND v6/inv/<snap> MUST ALL be bounded to 2 while preserving
       //    foreign files!
       for (int i = 2; i <= 5; i++) {
         Thread.sleep(5);
