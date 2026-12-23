@@ -453,7 +453,8 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
 
       if (baseline == null || diffFromBaseline == null || invStore == null) {
         // M1: Explicitly disable Skycache reuse (never fall back to hitting another baseline!).
-        clearLocalState();
+        // This command cannot read the store, so do not keep the packs mapped.
+        closeStores();
         env.getReporter()
             .handle(
                 Event.info(
@@ -562,6 +563,24 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
         localMetadataStore.validateWritableDirectories();
       }
     }
+  }
+
+  /**
+   * Unmaps the packs and drops the block cache. {@link #ensureStoreInitialized} opens the store
+   * again for the next command that needs it. The Skyframe graph does not refer to the store.
+   */
+  @Override
+  public void trimIdleResources() {
+    closeStores();
+  }
+
+  synchronized int openSegmentHandleCountForTesting() {
+    return diskStore == null ? 0 : diskStore.openSegmentHandleCountForTesting();
+  }
+
+  @Nullable
+  synchronized LocalDiskFingerprintValueStore getDiskStoreForTesting() {
+    return diskStore;
   }
 
   private synchronized void closeStores() {

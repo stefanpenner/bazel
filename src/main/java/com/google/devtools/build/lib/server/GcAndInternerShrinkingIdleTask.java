@@ -27,9 +27,23 @@ public final class GcAndInternerShrinkingIdleTask implements IdleTask {
   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
 
   private final boolean stateKeptAfterBuild;
+  private final HeapShrinkingGc gc;
 
   public GcAndInternerShrinkingIdleTask(boolean stateKeptAfterBuild) {
+    this(stateKeptAfterBuild, new HeapShrinkingGc.HotSpotVmOptions(), System::gc);
+  }
+
+  GcAndInternerShrinkingIdleTask(
+      boolean stateKeptAfterBuild, HeapShrinkingGc.VmOptions options, Runnable gc) {
     this.stateKeptAfterBuild = stateKeptAfterBuild;
+    this.gc = new HeapShrinkingGc(options, gc);
+  }
+
+  /** The delay of this task. A task that releases heap must use the same delay to run first. */
+  public static Duration delay(boolean stateKeptAfterBuild) {
+    // If state was kept after the build, wait for a few seconds before triggering GC, to
+    // avoid unnecessarily slowing down an immediately following incremental build.
+    return stateKeptAfterBuild ? Duration.ofSeconds(10) : Duration.ZERO;
   }
 
   @Override
@@ -39,9 +53,7 @@ public final class GcAndInternerShrinkingIdleTask implements IdleTask {
 
   @Override
   public Duration delay() {
-    // If state was kept after the build, wait for a few seconds before triggering GC, to
-    // avoid unnecessarily slowing down an immediately following incremental build.
-    return stateKeptAfterBuild ? Duration.ofSeconds(10) : Duration.ZERO;
+    return delay(stateKeptAfterBuild);
   }
 
   @Override
@@ -49,7 +61,7 @@ public final class GcAndInternerShrinkingIdleTask implements IdleTask {
     MemoryMXBean memBean = ManagementFactory.getMemoryMXBean();
     MemoryUsage before = memBean.getHeapMemoryUsage();
     try (var p = GoogleAutoProfilerUtils.logged("Idle GC")) {
-      System.gc();
+      gc.run();
     }
     // Shrinking interner pools can take multiple seconds for large builds, and is maximally
     // effective for builds that don't keep state. Avoid running it if state was kept, or if the

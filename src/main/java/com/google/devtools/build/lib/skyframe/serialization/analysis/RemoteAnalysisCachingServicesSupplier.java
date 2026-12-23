@@ -114,6 +114,14 @@ public interface RemoteAnalysisCachingServicesSupplier {
     return null;
   }
 
+  /**
+   * Releases resources that an idle server does not need.
+   *
+   * <p>Called between commands, after {@link #resetCommandState} and before the idle garbage
+   * collection. The next command must be able to acquire the resources again.
+   */
+  default void trimIdleResources() {}
+
   /** Represents a remote service peer. */
   record Peer(String serviceName, String id) {
     public Peer {

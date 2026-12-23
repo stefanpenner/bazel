@@ -31,7 +31,10 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.stream.Stream;
@@ -2452,6 +2455,72 @@ public final class LocalDiskFingerprintValueStoreTest {
       } else {
         assertThat(Character.isLowSurrogate(c)).isFalse();
       }
+    }
+  }
+
+  private static byte[] randomBytes(int length, int alphabet) {
+    var random = new Random(length);
+    byte[] bytes = new byte[length];
+    for (int i = 0; i < length; i++) {
+      bytes[i] = (byte) random.nextInt(alphabet);
+    }
+    return bytes;
+  }
+
+  @Test
+  public void unverifiedPrefix_isTheStartOfTheValue() throws Exception {
+    Path storeDir = tempFolder.newFolder("prefix").toPath();
+    var values = new LinkedHashMap<String, byte[]>();
+    // An alphabet of 4 compresses. An alphabet of 256 gives raw blocks.
+    for (int alphabet : new int[] {4, 256}) {
+      for (int length : new int[] {0, 1, 511, 512, 513, 60_000, 131_072, 131_073, 3_000_000}) {
+        values.put(alphabet + "/" + length, randomBytes(length, alphabet));
+      }
+    }
+    try (var writer = new LocalDiskFingerprintValueStore(storeDir)) {
+      for (var entry : values.entrySet()) {
+        var unused = writer.put(key(entry.getKey()), entry.getValue()).get();
+      }
+      writer.flushAllSegments();
+    }
+
+    // The second store reads the same pack through the read-only base layer.
+    Path localDir = tempFolder.newFolder("prefix-local").toPath();
+    try (var direct = new LocalDiskFingerprintValueStore(storeDir);
+        var layered = LocalDiskFingerprintValueStore.openLayered(storeDir, localDir)) {
+      for (var store : ImmutableList.of(direct, layered)) {
+        for (var entry : values.entrySet()) {
+          byte[] rawKey = key(entry.getKey()).toBytes();
+          byte[] value = entry.getValue();
+          for (int maxBytes : new int[] {1, 512, 200_000}) {
+            assertThat(store.getUnverifiedPrefixOrNull(rawKey, maxBytes))
+                .isEqualTo(Arrays.copyOf(value, Math.min(maxBytes, value.length)));
+          }
+          assertThat(store.getRawBytesAfterPrefixOrNull(rawKey)).isEqualTo(value);
+        }
+        assertThat(store.getUnverifiedPrefixOrNull(key("absent").toBytes(), 512)).isNull();
+      }
+    }
+  }
+
+  @Test
+  public void unverifiedPrefix_ofLargeValue_decodesOneFrameBlock() throws Exception {
+    Path storeDir = tempFolder.newFolder("prefix-cost").toPath();
+    byte[] value = randomBytes(3_000_000, /* alphabet= */ 4);
+    byte[] rawKey = key("large").toBytes();
+    try (var writer = new LocalDiskFingerprintValueStore(storeDir)) {
+      var unused = writer.put(key("large"), value).get();
+      writer.flushAllSegments();
+    }
+    try (var store = new LocalDiskFingerprintValueStore(storeDir)) {
+      assertThat(store.getUnverifiedPrefixOrNull(rawKey, 512)).hasLength(512);
+      assertThat(store.decompressedBytesForTesting()).isAtMost(128 * 1024);
+      assertThat(store.getStats().valueBytesReceived()).isEqualTo(512);
+      assertThat(store.getStats().entriesFound()).isEqualTo(1);
+
+      assertThat(store.getRawBytesAfterPrefixOrNull(rawKey)).isEqualTo(value);
+      assertThat(store.decompressedBytesForTesting()).isAtLeast(value.length);
+      assertThat(store.getStats().entriesFound()).isEqualTo(1);
     }
   }
 

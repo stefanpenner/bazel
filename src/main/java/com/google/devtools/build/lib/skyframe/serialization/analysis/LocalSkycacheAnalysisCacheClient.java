@@ -14,7 +14,6 @@
 package com.google.devtools.build.lib.skyframe.serialization.analysis;
 
 import static com.google.common.util.concurrent.Futures.immediateFuture;
-import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.devtools.build.lib.skyframe.serialization.proto.DataType.DATA_TYPE_ANALYSIS_NODE;
 import static com.google.devtools.build.lib.skyframe.serialization.proto.DataType.DATA_TYPE_EMPTY;
 import static com.google.devtools.build.lib.skyframe.serialization.proto.DataType.DATA_TYPE_EXECUTION_NODE;
@@ -22,7 +21,6 @@ import static com.google.devtools.build.lib.skyframe.serialization.proto.DataTyp
 import static com.google.devtools.build.lib.skyframe.serialization.proto.DataType.DATA_TYPE_LISTING;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.concurrent.safeexecutor.SafeExecutor;
 import com.google.devtools.build.lib.concurrent.safeexecutor.SafeFutures;
@@ -51,6 +49,7 @@ import com.google.devtools.build.lib.skyframe.serialization.proto.DataType;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.CodedInputStream;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
@@ -61,10 +60,16 @@ import javax.annotation.Nullable;
  * <p>Reads invalidation DAG records exclusively from the snapshot-scoped invalidation store
  * ({@code v2/inv/<snapshotDigest>/}) matching {@code selectedBaseline} (fixing C1), and verifies
  * metadata against the exact selected baseline (fixing M1).
+ *
+ * <p>When the workspace has changes, a lookup validates the invalidation header before it reads the
+ * payload. An invalidated entry then costs one short prefix read.
  */
 final class LocalSkycacheAnalysisCacheClient implements RemoteAnalysisCacheClient {
 
   private static final int VALIDITY_HORIZON = 0;
+
+  /** Holds the invalidation header of almost every entry. A longer header needs a full read. */
+  static final int HEADER_PREFIX_BYTES = 512;
 
   private final LocalDiskFingerprintValueStore rootStore;
   private final FingerprintValueStore snapshotInvalidationStore;
@@ -104,161 +109,187 @@ final class LocalSkycacheAnalysisCacheClient implements RemoteAnalysisCacheClien
   }
 
   private ListenableFuture<LookupResult> doLookup(ByteString key) {
-    byte[] rawEntry;
+    byte[] rawKey = key.toByteArray();
     try {
-      rawEntry = rootStore.getRawBytesOrNull(key.toByteArray());
-    } catch (IOException e) {
-      return immediateFuture(LookupResult.forMiss(MissReason.MISS_REASON_INFRA_FAILURE));
-    }
-    if (rawEntry == null || rawEntry.length == 0) {
-      return immediateFuture(LookupResult.forMiss(MissReason.MISS_REASON_SKYVALUE_MISS));
-    }
-
-    try {
-      CodedInputStream codedIn = CodedInputStream.newInstance(rawEntry);
-      DataType dataType = DataType.forNumber(codedIn.readEnum());
-      if (dataType == null) {
-        return immediateFuture(LookupResult.forMiss(MissReason.MISS_REASON_INFRA_FAILURE));
+      byte[] start =
+          hasNoWorkspaceChanges
+              ? rootStore.getRawBytesOrNull(rawKey)
+              : rootStore.getUnverifiedPrefixOrNull(rawKey, HEADER_PREFIX_BYTES);
+      if (start == null || start.length == 0) {
+        return immediateFuture(LookupResult.forMiss(MissReason.MISS_REASON_SKYVALUE_MISS));
       }
-
-      return switch (dataType) {
-        case DATA_TYPE_EMPTY -> {
-          ByteString payload = remainingBytes(rawEntry, codedIn);
-          yield immediateFuture(recordHit(payload, /* invFp= */ null));
+      Header header;
+      try {
+        header = Header.parse(start);
+      } catch (IOException e) {
+        if (hasNoWorkspaceChanges || start.length < HEADER_PREFIX_BYTES) {
+          throw e;
         }
-        case DATA_TYPE_FILE -> {
-          String fileKey = codedIn.readString();
-          ByteString payload = remainingBytes(rawEntry, codedIn);
-          if (hasNoWorkspaceChanges) {
-            yield immediateFuture(recordHit(payload, /* invFp= */ null));
-          }
-          yield validateFile(fileKey, payload);
+        // The key is a path without a length limit, so the prefix can end inside the header.
+        start = rootStore.getRawBytesAfterPrefixOrNull(rawKey);
+        if (start == null) {
+          throw e;
         }
-        case DATA_TYPE_LISTING -> {
-          String listingKey = codedIn.readString();
-          ByteString payload = remainingBytes(rawEntry, codedIn);
-          if (hasNoWorkspaceChanges) {
-            yield immediateFuture(recordHit(payload, /* invFp= */ null));
-          }
-          yield validateListing(listingKey, payload);
-        }
-        case DATA_TYPE_ANALYSIS_NODE, DATA_TYPE_EXECUTION_NODE -> {
-          PackedFingerprint invKey = PackedFingerprint.readFrom(codedIn);
-          ByteString payload = remainingBytes(rawEntry, codedIn);
-          ByteString invFp = ByteString.copyFrom(invKey.toBytes());
-          if (hasNoWorkspaceChanges) {
-            yield immediateFuture(recordHit(payload, invFp));
-          }
-          yield validateNested(invKey, dataType == DATA_TYPE_ANALYSIS_NODE, payload, invFp);
-        }
-        default -> immediateFuture(LookupResult.forMiss(MissReason.MISS_REASON_INFRA_FAILURE));
+        header = Header.parse(start);
+      }
+      if (hasNoWorkspaceChanges) {
+        return immediateFuture(recordHit(start, header));
+      }
+      var entry = new UnreadEntry(rawKey, header, Arrays.copyOf(start, header.length()));
+      return switch (header.type()) {
+        case DATA_TYPE_FILE -> validateFile(entry);
+        case DATA_TYPE_LISTING -> validateListing(entry);
+        case DATA_TYPE_ANALYSIS_NODE, DATA_TYPE_EXECUTION_NODE -> validateNested(entry);
+        default -> immediateFuture(readValidated(entry));
       };
     } catch (IOException e) {
       return immediateFuture(LookupResult.forMiss(MissReason.MISS_REASON_INFRA_FAILURE));
     }
   }
 
-  private ListenableFuture<LookupResult> validateFile(String fileKey, ByteString payload) {
+  /**
+   * The start of an entry, which names its invalidation data.
+   *
+   * @param fileOrListingKey set only for file and listing entries
+   * @param nestedKey set only for analysis and execution nodes
+   * @param length the offset of the payload
+   */
+  private record Header(
+      DataType type,
+      @Nullable String fileOrListingKey,
+      @Nullable PackedFingerprint nestedKey,
+      int length) {
+
+    static Header parse(byte[] entry) throws IOException {
+      CodedInputStream codedIn = CodedInputStream.newInstance(entry);
+      DataType type = DataType.forNumber(codedIn.readEnum());
+      String fileOrListingKey = null;
+      PackedFingerprint nestedKey = null;
+      switch (type) {
+        case DATA_TYPE_EMPTY -> {}
+        case DATA_TYPE_FILE, DATA_TYPE_LISTING -> fileOrListingKey = codedIn.readString();
+        case DATA_TYPE_ANALYSIS_NODE, DATA_TYPE_EXECUTION_NODE ->
+            nestedKey = PackedFingerprint.readFrom(codedIn);
+        case null, default -> throw new IOException("Unsupported invalidation data type " + type);
+      }
+      return new Header(type, fileOrListingKey, nestedKey, codedIn.getTotalBytesRead());
+    }
+  }
+
+  /** An entry of which only the header was read. */
+  private record UnreadEntry(byte[] rawKey, Header header, byte[] headerBytes) {}
+
+  private ListenableFuture<LookupResult> validateFile(UnreadEntry entry) {
     FileDependenciesOrFuture depsOrFuture =
-        deserializer.getFileDependencies(fileKey, snapshotInvalidationStore);
+        deserializer.getFileDependencies(
+            entry.header().fileOrListingKey(), snapshotInvalidationStore);
     return switch (depsOrFuture) {
       case FileDependencies deps ->
-          evaluateFileOpMatch(validator.matches(deps, VALIDITY_HORIZON), payload);
+          evaluateFileOpMatch(validator.matches(deps, VALIDITY_HORIZON), entry);
       case FutureFileDependencies future ->
-          Futures.transformAsync(
+          SafeFutures.transformAsync(
               future,
-              deps -> evaluateFileOpMatch(validator.matches(deps, VALIDITY_HORIZON), payload),
-              directExecutor());
+              deps -> evaluateFileOpMatch(validator.matches(deps, VALIDITY_HORIZON), entry),
+              executor);
     };
   }
 
-  private ListenableFuture<LookupResult> validateListing(String listingKey, ByteString payload) {
+  private ListenableFuture<LookupResult> validateListing(UnreadEntry entry) {
     ListingDependenciesOrFuture depsOrFuture =
-        deserializer.getListingDependencies(listingKey, snapshotInvalidationStore);
+        deserializer.getListingDependencies(
+            entry.header().fileOrListingKey(), snapshotInvalidationStore);
     return switch (depsOrFuture) {
       case ListingDependencies deps ->
-          evaluateFileOpMatch(validator.matches(deps, VALIDITY_HORIZON), payload);
+          evaluateFileOpMatch(validator.matches(deps, VALIDITY_HORIZON), entry);
       case FutureListingDependencies future ->
-          Futures.transformAsync(
+          SafeFutures.transformAsync(
               future,
-              deps -> evaluateFileOpMatch(validator.matches(deps, VALIDITY_HORIZON), payload),
-              directExecutor());
+              deps -> evaluateFileOpMatch(validator.matches(deps, VALIDITY_HORIZON), entry),
+              executor);
     };
   }
 
   private ListenableFuture<LookupResult> evaluateFileOpMatch(
-      FileOpMatchResultOrFuture matchOrFuture, ByteString payload) {
+      FileOpMatchResultOrFuture matchOrFuture, UnreadEntry entry) {
     return switch (matchOrFuture) {
-      case FileOpMatchResult result -> immediateFuture(toLookupResult(result, payload));
+      case FileOpMatchResult result -> immediateFuture(toLookupResult(result, entry));
       case FutureFileOpMatchResult future ->
-          Futures.transform(future, result -> toLookupResult(result, payload), directExecutor());
+          SafeFutures.transform(future, result -> toLookupResult(result, entry), executor);
     };
   }
 
-  private LookupResult toLookupResult(FileOpMatchResult result, ByteString payload) {
+  private LookupResult toLookupResult(FileOpMatchResult result, UnreadEntry entry) {
     return result instanceof NoMatch
-        ? recordHit(payload, /* invFp= */ null)
+        ? readValidated(entry)
         : LookupResult.forMiss(MissReason.MISS_REASON_INVALIDATED);
   }
 
-  private ListenableFuture<LookupResult> validateNested(
-      PackedFingerprint invKey, boolean isAnalysisNode, ByteString payload, ByteString invFp) {
+  private ListenableFuture<LookupResult> validateNested(UnreadEntry entry) {
     NestedDependenciesOrFuture depsOrFuture =
-        deserializer.getNestedDependencies(invKey, snapshotInvalidationStore);
+        deserializer.getNestedDependencies(entry.header().nestedKey(), snapshotInvalidationStore);
     return switch (depsOrFuture) {
       case NestedDependencies deps ->
-          evaluateNestedMatch(
-              validator.matches(deps, VALIDITY_HORIZON), isAnalysisNode, payload, invFp);
+          evaluateNestedMatch(validator.matches(deps, VALIDITY_HORIZON), entry);
       case FutureNestedDependencies future ->
-          Futures.transformAsync(
+          SafeFutures.transformAsync(
               future,
-              deps ->
-                  evaluateNestedMatch(
-                      validator.matches(deps, VALIDITY_HORIZON), isAnalysisNode, payload, invFp),
-              directExecutor());
+              deps -> evaluateNestedMatch(validator.matches(deps, VALIDITY_HORIZON), entry),
+              executor);
     };
   }
 
   private ListenableFuture<LookupResult> evaluateNestedMatch(
-      NestedMatchResultOrFuture matchOrFuture,
-      boolean isAnalysisNode,
-      ByteString payload,
-      ByteString invFp) {
+      NestedMatchResultOrFuture matchOrFuture, UnreadEntry entry) {
     return switch (matchOrFuture) {
-      case NestedMatchResult result ->
-          immediateFuture(toNestedLookupResult(result, isAnalysisNode, payload, invFp));
+      case NestedMatchResult result -> immediateFuture(toNestedLookupResult(result, entry));
       case FutureNestedMatchResult future ->
-          Futures.transform(
-              future,
-              result -> toNestedLookupResult(result, isAnalysisNode, payload, invFp),
-              directExecutor());
+          SafeFutures.transform(future, result -> toNestedLookupResult(result, entry), executor);
     };
   }
 
-  private LookupResult toNestedLookupResult(
-      NestedMatchResult result, boolean isAnalysisNode, ByteString payload, ByteString invFp) {
+  private LookupResult toNestedLookupResult(NestedMatchResult result, UnreadEntry entry) {
     return switch (result) {
-      case NoMatch _ -> recordHit(payload, invFp);
+      case NoMatch _ -> readValidated(entry);
       case SourceMatch _ ->
-          isAnalysisNode
-              ? recordHit(payload, invFp)
+          entry.header().type() == DATA_TYPE_ANALYSIS_NODE
+              ? readValidated(entry)
               : LookupResult.forMiss(MissReason.MISS_REASON_INVALIDATED);
       case AnalysisMatch _, AnalysisAndSourceMatch _, AlwaysMatch _ ->
           LookupResult.forMiss(MissReason.MISS_REASON_INVALIDATED);
     };
   }
 
-  private LookupResult recordHit(ByteString payload, @Nullable ByteString invFp) {
-    if (payload.isEmpty()) {
+  /**
+   * Reads an entry whose invalidation data matched no change.
+   *
+   * <p>The full read has the CRC32 and conflict checks that the prefix read has not. The header must
+   * be the one that was validated, or the hit would rest on the wrong invalidation data.
+   */
+  private LookupResult readValidated(UnreadEntry entry) {
+    byte[] rawEntry;
+    try {
+      rawEntry = rootStore.getRawBytesAfterPrefixOrNull(entry.rawKey());
+    } catch (IOException e) {
       return LookupResult.forMiss(MissReason.MISS_REASON_INFRA_FAILURE);
     }
-    bytesReceived.addAndGet(payload.size());
-    return LookupResult.forHit(payload, invFp);
+    int length = entry.header().length();
+    if (rawEntry == null
+        || rawEntry.length < length
+        || !Arrays.equals(rawEntry, 0, length, entry.headerBytes(), 0, length)) {
+      return LookupResult.forMiss(MissReason.MISS_REASON_INFRA_FAILURE);
+    }
+    return recordHit(rawEntry, entry.header());
   }
 
-  private static ByteString remainingBytes(byte[] rawEntry, CodedInputStream codedIn) {
-    int offset = codedIn.getTotalBytesRead();
-    return ByteString.copyFrom(rawEntry, offset, rawEntry.length - offset);
+  private LookupResult recordHit(byte[] rawEntry, Header header) {
+    int payloadLength = rawEntry.length - header.length();
+    if (payloadLength == 0) {
+      return LookupResult.forMiss(MissReason.MISS_REASON_INFRA_FAILURE);
+    }
+    bytesReceived.addAndGet(payloadLength);
+    return LookupResult.forHit(
+        ByteString.copyFrom(rawEntry, header.length(), payloadLength),
+        header.nestedKey() == null ? null : ByteString.copyFrom(header.nestedKey().toBytes()));
   }
 
   @Override

@@ -169,6 +169,7 @@ java_library(
     name = "gc_and_interner_shrinking_idle_task",
     srcs = [
         "GcAndInternerShrinkingIdleTask.java",
+        "HeapShrinkingGc.java",
     ],
     deps = [
         ":idle_task",

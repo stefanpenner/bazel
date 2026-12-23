@@ -674,6 +674,12 @@ public final class BlazeRuntime implements BugReport.BlazeRuntimeInterface {
     return queryRuntimeHelperFactory;
   }
 
+  /** Whether the server keeps the Skyframe graph of this command for the next command. */
+  public static boolean isStateKeptAfterBuild(CommandEnvironment env) {
+    return !env.getCommandName().equals("clean")
+        && env.getOptions().getOptions(KeepStateAfterBuildOption.class).getKeepStateAfterBuild();
+  }
+
   /**
    * Hook method called by the BlazeCommandDispatcher prior to the dispatch of each command.
    *
@@ -706,12 +712,7 @@ public final class BlazeRuntime implements BugReport.BlazeRuntimeInterface {
       }
     }
 
-    boolean stateKeptAfterBuild =
-        !env.getCommandName().equals("clean")
-            && env.getOptions()
-                .getOptions(KeepStateAfterBuildOption.class)
-                .getKeepStateAfterBuild();
-    env.addIdleTask(new GcAndInternerShrinkingIdleTask(stateKeptAfterBuild));
+    env.addIdleTask(new GcAndInternerShrinkingIdleTask(isStateKeptAfterBuild(env)));
 
     if (options.getInstallBaseGcMaxAge() != null && !options.getInstallBaseGcMaxAge().isZero()) {
       env.addIdleTask(

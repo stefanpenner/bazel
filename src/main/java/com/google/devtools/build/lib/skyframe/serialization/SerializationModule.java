@@ -23,10 +23,14 @@ import com.google.devtools.build.lib.concurrent.safeexecutor.SafeExecutor;
 import com.google.devtools.build.lib.concurrent.safeexecutor.SafeExecutorOwner;
 import com.google.devtools.build.lib.runtime.BlazeModule;
 import com.google.devtools.build.lib.runtime.BlazeRuntime;
+import com.google.devtools.build.lib.runtime.CommandEnvironment;
 import com.google.devtools.build.lib.runtime.WorkspaceBuilder;
+import com.google.devtools.build.lib.server.GcAndInternerShrinkingIdleTask;
+import com.google.devtools.build.lib.server.IdleTask;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.LocalSkycacheServicesSupplier;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCachingServicesSupplier;
 import com.google.errorprone.annotations.ForOverride;
+import java.time.Duration;
 import java.util.function.Supplier;
 
 /** A {@link BlazeModule} to store Skyframe serialization lifecycle hooks. */
@@ -51,6 +55,34 @@ public class SerializationModule extends BlazeModule {
     remoteAnalysisCachingServicesSupplier = getAnalysisCachingServicesSupplier(runtime);
     builder.setRemoteAnalysisCachingServicesSupplier(remoteAnalysisCachingServicesSupplier);
     builder.setFingerprinterForAnalysisCaching(getFingerprinterForAnalysisCaching());
+  }
+
+  /**
+   * Registers the trim. Modules run before {@link BlazeRuntime} registers the idle garbage
+   * collection and both tasks have the same delay, so the collection can reclaim what the trim
+   * releases.
+   */
+  @Override
+  public void beforeCommand(CommandEnvironment env) {
+    if (remoteAnalysisCachingServicesSupplier != null) {
+      env.addIdleTask(
+          new TrimIdleTask(
+              remoteAnalysisCachingServicesSupplier,
+              GcAndInternerShrinkingIdleTask.delay(BlazeRuntime.isStateKeptAfterBuild(env))));
+    }
+  }
+
+  private record TrimIdleTask(RemoteAnalysisCachingServicesSupplier supplier, Duration delay)
+      implements IdleTask {
+    @Override
+    public String displayName() {
+      return "Skycache trim";
+    }
+
+    @Override
+    public void run() {
+      supplier.trimIdleResources();
+    }
   }
 
   @Override

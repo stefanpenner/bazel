@@ -19,8 +19,10 @@ import static com.google.devtools.build.lib.skyframe.serialization.WriteStatuses
 import static com.google.devtools.build.lib.skyframe.serialization.WriteStatuses.immediateWriteStatus;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
+import com.github.luben.zstd.RecyclingBufferPool;
 import com.github.luben.zstd.Zstd;
 import com.github.luben.zstd.ZstdException;
+import com.github.luben.zstd.ZstdInputStreamNoFinalizer;
 import com.google.common.collect.ImmutableList;
 import com.google.common.hash.Hashing;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -29,6 +31,7 @@ import com.google.devtools.build.lib.skyframe.serialization.KeyBytesProvider;
 import com.google.devtools.build.lib.skyframe.serialization.WriteStatus;
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
@@ -129,6 +132,8 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   private static final int BLOCK_CACHE_SHARDS = 16;
   private static final long BLOCK_CACHE_MAX_BYTES = 64L * 1024L * 1024L;
   private static final int BLOCK_CACHE_MAX_BLOCK_BYTES = 256 * 1024;
+  /** Zstd always decodes whole frame blocks, so this is the cost of one short prefix read. */
+  private static final int ZSTD_FRAME_BLOCK_BYTES = 128 * 1024;
   private static final int MAX_BLOCK_RAW_BYTES = 256 * 1024 * 1024; // 256 MiB per value/block
   private static final int MAX_BLOCK_COUNT = 2_000_000;
   private static final int MAX_INDEX_ENTRIES = 4_000_000; // 128 MiB max index per segment
@@ -1471,6 +1476,16 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     entriesNotFound.set(0);
     getBatches.set(0);
     setBatches.set(0);
+    blockCache.decompressedBytes.set(0);
+    if (baseStore != null) {
+      baseStore.blockCache.decompressedBytes.set(0);
+    }
+  }
+
+  /** Upper bound of the block bytes that reads decompressed since {@link #resetStats}. */
+  long decompressedBytesForTesting() {
+    return blockCache.decompressedBytes.get()
+        + (baseStore != null ? baseStore.decompressedBytesForTesting() : 0);
   }
 
   @Override
@@ -1519,6 +1534,44 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     ensureOpen();
     return readFromNamespace(
         chunksNamespace, baseStore != null ? baseStore.chunksNamespace : null, rawKey);
+  }
+
+  /**
+   * Reads at most the first {@code maxBytes} of a chunk without a copy of the rest.
+   *
+   * <p>The prefix has no value-level CRC32 or cross-layer conflict check, so a caller may use it
+   * only to reject the entry. A caller that accepts the entry must read it in full with {@link
+   * #getRawBytesAfterPrefixOrNull}.
+   */
+  @Nullable
+  byte[] getUnverifiedPrefixOrNull(byte[] rawKey, int maxBytes) throws IOException {
+    ensureOpen();
+    getBatches.incrementAndGet();
+    Key128 key = Key128.of(rawKey);
+    byte[] prefix = chunksNamespace.getPrefixOrNull(key, maxBytes);
+    if (prefix == null && baseStore != null) {
+      prefix = baseStore.chunksNamespace.getPrefixOrNull(key, maxBytes);
+    }
+    if (prefix == null) {
+      entriesNotFound.incrementAndGet();
+      return null;
+    }
+    valueBytesReceived.addAndGet(prefix.length);
+    entriesFound.incrementAndGet();
+    return prefix;
+  }
+
+  /**
+   * Same checks as {@link #getRawBytesOrNull}, for an entry that {@link #getUnverifiedPrefixOrNull}
+   * already counted as found.
+   */
+  @Nullable
+  byte[] getRawBytesAfterPrefixOrNull(byte[] rawKey) throws IOException {
+    byte[] bytes = getRawBytesOrNull(rawKey);
+    if (bytes != null) {
+      entriesFound.decrementAndGet();
+    }
+    return bytes;
   }
 
   public FingerprintValueStore scopedInvalidationStore(
@@ -2370,6 +2423,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
 
     private final Shard[] shards;
     private final int shardMask;
+    final AtomicLong decompressedBytes = new AtomicLong();
 
     BlockCache(int shardCount, long maxTotalBytes) {
       int n = Integer.highestOneBit(Math.max(1, shardCount));
@@ -2838,17 +2892,8 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
               seg, ValueLayout.JAVA_BYTE, fileOffset + hit.offsetInBlock(), value, 0, hit.valLen());
         }
       } else {
-        byte[] rawBlock = blockCache.get(segmentId, hit.blockIdx());
-        if (rawBlock == null) {
-          byte[] compressed = new byte[storedLen];
-          MemorySegment.copy(seg, ValueLayout.JAVA_BYTE, fileOffset, compressed, 0, storedLen);
-          rawBlock = zstdDecompressChecked(compressed, rawLen, name + "#" + hit.blockIdx());
-          if (computeCrc32(rawBlock) != rawCrc32) {
-            throw new IOException(
-                "CRC32 mismatch on decompressed block " + hit.blockIdx() + " in " + name);
-          }
-          blockCache.put(segmentId, hit.blockIdx(), rawBlock);
-        }
+        byte[] rawBlock =
+            getDecompressedBlockRetained(hit.blockIdx(), fileOffset, storedLen, rawLen, rawCrc32);
         if (hit.valLen() > 0) {
           System.arraycopy(rawBlock, hit.offsetInBlock(), value, 0, hit.valLen());
         }
@@ -2857,6 +2902,98 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
         throw new IOException("CRC32 mismatch reading SKY5 value in " + name);
       }
       return value;
+    }
+
+    private byte[] getDecompressedBlockRetained(
+        int blockIdx, long fileOffset, int storedLen, int rawLen, int rawCrc32) throws IOException {
+      byte[] rawBlock = blockCache.get(segmentId, blockIdx);
+      if (rawBlock != null) {
+        return rawBlock;
+      }
+      byte[] compressed = new byte[storedLen];
+      MemorySegment.copy(seg, ValueLayout.JAVA_BYTE, fileOffset, compressed, 0, storedLen);
+      rawBlock = zstdDecompressChecked(compressed, rawLen, name + "#" + blockIdx);
+      blockCache.decompressedBytes.addAndGet(rawLen);
+      if (computeCrc32(rawBlock) != rawCrc32) {
+        throw new IOException("CRC32 mismatch on decompressed block " + blockIdx + " in " + name);
+      }
+      blockCache.put(segmentId, blockIdx, rawBlock);
+      return rawBlock;
+    }
+
+    /** Reads the first bytes of a value. Does not check the CRC32 of the value. */
+    byte[] readPrefixRetained(LookupHit hit, int maxBytes) throws IOException {
+      if (hit.blockIdx() == EMPTY_VALUE_BLOCK_IDX) {
+        return EMPTY_BYTES;
+      }
+      long bOff = blockTableOffset + (long) hit.blockIdx() * BLOCK_ENTRY_BYTES;
+      long fileOffset = seg.get(JAVA_LONG_BE, bOff);
+      int storedLen = seg.get(JAVA_INT_BE, bOff + 8);
+      int rawLen = seg.get(JAVA_INT_BE, bOff + 12);
+      int rawCrc32 = seg.get(JAVA_INT_BE, bOff + 16);
+      int flags = seg.get(JAVA_INT_BE, bOff + 20);
+
+      byte[] prefix = new byte[Math.min(hit.valLen(), maxBytes)];
+      if (flags == BLOCK_FLAG_RAW) {
+        MemorySegment.copy(
+            seg,
+            ValueLayout.JAVA_BYTE,
+            fileOffset + hit.offsetInBlock(),
+            prefix,
+            0,
+            prefix.length);
+      } else if (rawLen > ZSTD_FRAME_BLOCK_BYTES && hit.offsetInBlock() == 0) {
+        // A value above BLOCK_TARGET_BYTES has its own block. Decode only the start of the block.
+        try (InputStream in =
+            new ZstdInputStreamNoFinalizer(
+                new MappedInputStream(seg.asSlice(fileOffset, storedLen)),
+                RecyclingBufferPool.INSTANCE)) {
+          if (in.readNBytes(prefix, 0, prefix.length) != prefix.length) {
+            throw new IOException("Truncated zstd block " + hit.blockIdx() + " in " + name);
+          }
+        }
+        blockCache.decompressedBytes.addAndGet(ZSTD_FRAME_BLOCK_BYTES);
+      } else {
+        // Small values share a block. The verified block goes to the cache for its neighbors.
+        byte[] rawBlock =
+            getDecompressedBlockRetained(hit.blockIdx(), fileOffset, storedLen, rawLen, rawCrc32);
+        System.arraycopy(rawBlock, hit.offsetInBlock(), prefix, 0, prefix.length);
+      }
+      return prefix;
+    }
+  }
+
+  /** Reads a mapped range in short steps, so a prefix read does not touch the whole range. */
+  private static final class MappedInputStream extends InputStream {
+    private static final int MAX_READ_BYTES = 16 * 1024;
+
+    private final MemorySegment range;
+    private long position = 0;
+
+    MappedInputStream(MemorySegment range) {
+      this.range = range;
+    }
+
+    @Override
+    public int read() {
+      return position < range.byteSize()
+          ? range.get(ValueLayout.JAVA_BYTE, position++) & 0xFF
+          : -1;
+    }
+
+    @Override
+    public int read(byte[] dest, int offset, int length) {
+      if (length == 0) {
+        return 0;
+      }
+      long remaining = range.byteSize() - position;
+      if (remaining == 0) {
+        return -1;
+      }
+      int count = (int) Math.min(remaining, Math.min(length, MAX_READ_BYTES));
+      MemorySegment.copy(range, ValueLayout.JAVA_BYTE, position, dest, offset, count);
+      position += count;
+      return count;
     }
   }
 
@@ -3459,6 +3596,23 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
           }
         }
         return foundBytes;
+      } finally {
+        releaseAll(segs);
+      }
+    }
+
+    /** Returns the start of the first match. Does not check for conflicts between segments. */
+    @Nullable
+    byte[] getPrefixOrNull(Key128 key, int maxBytes) throws IOException {
+      List<MappedSegment> segs = retainActiveSnapshot();
+      try {
+        for (MappedSegment seg : segs) {
+          LookupHit hit = seg.lookupRetained(key);
+          if (hit != null) {
+            return seg.readPrefixRetained(hit, maxBytes);
+          }
+        }
+        return null;
       } finally {
         releaseAll(segs);
       }
