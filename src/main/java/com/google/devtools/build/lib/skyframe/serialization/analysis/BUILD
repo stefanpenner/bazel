@@ -896,6 +896,9 @@ java_library(
 java_library(
     name = "local_skycache",
     srcs = [
+        "BaselineMissReport.java",
+        "BaselineQuery.java",
+        "ExternalEnvHasher.java",
         "LocalDiskFingerprintValueStore.java",
         "LocalSkycacheAnalysisCacheClient.java",
         "LocalSkycacheMetadataParams.java",

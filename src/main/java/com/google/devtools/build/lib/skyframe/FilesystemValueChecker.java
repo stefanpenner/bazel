@@ -264,28 +264,30 @@ public class FilesystemValueChecker {
 
     boolean interrupted;
     try (SilentCloseable c = Profiler.instance().profile("getDirtyActionValues/statFiles")) {
-      for (List<Map.Entry<SkyKey, ActionExecutionValue>> shard : actionKeyShards) {
-        Runnable job =
-            (batchStatter == null)
-                ? outputStatJob(
-                    dirtyKeys,
-                    shard,
-                    knownModifiedOutputFiles,
-                    sortedKnownModifiedOutputFiles,
-                    outputChecker,
-                    modifiedOutputsReceiver)
-                : batchStatJob(
-                    dirtyKeys,
-                    shard,
-                    batchStatter,
-                    knownModifiedOutputFiles,
-                    sortedKnownModifiedOutputFiles,
-                    outputChecker,
-                    modifiedOutputsReceiver);
-        executor.execute(job);
+      try {
+        for (List<Map.Entry<SkyKey, ActionExecutionValue>> shard : actionKeyShards) {
+          Runnable job =
+              (batchStatter == null)
+                  ? outputStatJob(
+                      dirtyKeys,
+                      shard,
+                      knownModifiedOutputFiles,
+                      sortedKnownModifiedOutputFiles,
+                      outputChecker,
+                      modifiedOutputsReceiver)
+                  : batchStatJob(
+                      dirtyKeys,
+                      shard,
+                      batchStatter,
+                      knownModifiedOutputFiles,
+                      sortedKnownModifiedOutputFiles,
+                      outputChecker,
+                      modifiedOutputsReceiver);
+          executor.execute(job);
+        }
+      } finally {
+        interrupted = ExecutorUtil.interruptibleShutdown(executor);
       }
-
-      interrupted = ExecutorUtil.interruptibleShutdown(executor);
     }
     if (dirtyKeys.isEmpty()) {
       logger.atInfo().log("Completed output file stat checks, no modified outputs found");
@@ -679,54 +681,58 @@ public class FilesystemValueChecker {
                 elapsedTimeNanos, numKeysChecked.get(), keys.size());
           }
         };
+    boolean interrupted;
     try (AutoProfiler prof = AutoProfiler.create(elapsedTimeReceiver)) {
-      for (final SkyKey key : keys) {
-        if (!checker.applies(key)) {
-          continue;
+      try {
+        for (final SkyKey key : keys) {
+          if (!checker.applies(key)) {
+            continue;
+          }
+          Preconditions.checkState(
+              key.functionName().getHermeticity() == FunctionHermeticity.NONHERMETIC,
+              "Only non-hermetic keys can be dirty roots: %s",
+              key);
+          executor.execute(
+              () -> {
+                SkyValue value;
+                try {
+                  value = fetcher.get(key);
+                } catch (InterruptedException e) {
+                  // Exit fast. Interrupt is handled below on the main thread.
+                  return;
+                }
+                if (!checkMissingValues && value == null) {
+                  return;
+                }
+                @Nullable
+                Version oldMtsv =
+                    inMemoryGraph != null
+                        ? inMemoryGraph
+                            .get(/* requestor= */ null, Reason.OTHER, key)
+                            .getMaxTransitiveSourceVersion()
+                        : null;
+                numKeysChecked.incrementAndGet();
+                DirtyResult result;
+                try {
+                  result = checker.check(key, value, oldMtsv, syscallCache, tsgm);
+                } catch (IOException e) {
+                  // Treat IOException as dirty with an unknown value. If this key is requested during
+                  // an evaluation, we'll attempt to evaluate it - the error may turn out to be
+                  // permanent or transient.
+                  result = DirtyResult.dirty();
+                }
+                if (result.isDirty()) {
+                  batchResult.add(
+                      key, value, result.getNewValue(), result.getNewMaxTransitiveSourceVersion());
+                }
+              });
         }
-        Preconditions.checkState(
-            key.functionName().getHermeticity() == FunctionHermeticity.NONHERMETIC,
-            "Only non-hermetic keys can be dirty roots: %s",
-            key);
-        executor.execute(
-            () -> {
-              SkyValue value;
-              try {
-                value = fetcher.get(key);
-              } catch (InterruptedException e) {
-                // Exit fast. Interrupt is handled below on the main thread.
-                return;
-              }
-              if (!checkMissingValues && value == null) {
-                return;
-              }
-              @Nullable
-              Version oldMtsv =
-                  inMemoryGraph != null
-                      ? inMemoryGraph
-                          .get(/* requestor= */ null, Reason.OTHER, key)
-                          .getMaxTransitiveSourceVersion()
-                      : null;
-              numKeysChecked.incrementAndGet();
-              DirtyResult result;
-              try {
-                result = checker.check(key, value, oldMtsv, syscallCache, tsgm);
-              } catch (IOException e) {
-                // Treat IOException as dirty with an unknown value. If this key is requested during
-                // an evaluation, we'll attempt to evaluate it - the error may turn out to be
-                // permanent or transient.
-                result = DirtyResult.dirty();
-              }
-              if (result.isDirty()) {
-                batchResult.add(
-                    key, value, result.getNewValue(), result.getNewMaxTransitiveSourceVersion());
-              }
-            });
+      } finally {
+        // If a Runnable above crashes, this shutdown can still succeed but the whole server will
+        // come down shortly.
+        interrupted = ExecutorUtil.interruptibleShutdown(executor);
       }
-
-      // If a Runnable above crashes, this shutdown can still succeed but the whole server will come
-      // down shortly.
-      if (ExecutorUtil.interruptibleShutdown(executor)) {
+      if (interrupted) {
         throw new InterruptedException();
       }
     }

@@ -34,6 +34,7 @@ import com.google.devtools.build.lib.skyframe.serialization.FrontierNodeVersion;
 import com.google.devtools.build.lib.skyframe.serialization.InMemoryFingerprintValueStore;
 import com.google.devtools.build.lib.skyframe.serialization.SkycacheMetadataParams;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.ClientId.SnapshotClientId;
+import com.google.devtools.build.lib.skyframe.serialization.analysis.ExternalEnvHasher.ExternalEnv;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.LocalDiskFingerprintValueStore.DirIdentity;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.LocalDiskFingerprintValueStore.StoreLock;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.LocalSkycacheMetadataStore.BaselineRecord;
@@ -143,8 +144,8 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
       GitContext gitCtx = LocalSkycacheWorkspaceState.inspectGitContext(workspaceRoot);
       String headCommit = gitCtx.headCommit();
       String workspacePrefix = gitCtx.workspacePrefix();
-      String externalEnvHash =
-          LocalSkycacheWorkspaceState.computeExternalEnvHash(workspaceRoot, env);
+      ExternalEnv externalEnv = LocalSkycacheWorkspaceState.computeExternalEnv(workspaceRoot, env);
+      String externalEnvHash = externalEnv.hash();
 
       FrontierNodeVersion probeVersion =
           new FrontierNodeVersion(
@@ -234,7 +235,7 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
                     return false;
                   }
                   String postExt =
-                      LocalSkycacheWorkspaceState.computeExternalEnvHash(workspaceRoot, env);
+                      LocalSkycacheWorkspaceState.computeExternalEnv(workspaceRoot, env).hash();
                   if (!postExt.equals(externalEnvHash)) {
                     env.getReporter()
                         .handle(
@@ -258,7 +259,7 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
                                     + " manifest publication."));
                     return false;
                   }
-                  // Atomically seal & publish all v5 segment packfiles BEFORE the manifest becomes
+                  // Atomically seal & publish all v6 segment packfiles BEFORE the manifest becomes
                   // visible to any reader process.
                   diskStore.flushAllSegments();
                   return true;
@@ -285,7 +286,8 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
                       options.getLocalSkycacheCompactThreshold(),
                       options.getLocalSkycacheRetainBaselines(),
                       env.getReporter());
-                });
+                },
+                externalEnv.parts());
         localMetadataStore.setReverseIndexFlagsHash(configAndStarlarkHash);
         localMetadataStore.setReverseIndexOutputPath(rdepsOut);
         localMetadataStore.setReverseIndexWorkspaceComplete(
@@ -327,8 +329,11 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
       BaselineRecord baseline = null;
       WorkspaceDiff diffFromBaseline = null;
       FingerprintValueStore invStore = null;
+      BaselineMissReport.State missState = BaselineMissReport.State.STORE_CHANGED;
+      BaselineQuery query = null;
+      List<BaselineRecord> allBaselines = null;
       for (int attempt = 0; attempt < 3; attempt++) {
-        List<BaselineRecord> allBaselines = new ArrayList<>();
+        allBaselines = new ArrayList<>();
         String activeBaseStoreId;
         ImmutableList<String> activeBaseChunkSegments;
         try (StoreLock ignoredSharedLock = diskStore.acquireSharedStoreLock()) {
@@ -369,9 +374,8 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
           currentDirtyHash = headDiff.isEmpty() ? null : headDiff.diffFingerprint();
         }
 
-        List<BaselineRecord> rankedBaselines =
-            LocalSkycacheMetadataStore.rankCompatibleBaselines(
-                allBaselines,
+        query =
+            new BaselineQuery(
                 bazelVersion,
                 configAndStarlarkHash,
                 externalEnvHash,
@@ -381,7 +385,9 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
                 options.getSkycacheBaselineCommit(),
                 currentDirtyHash,
                 activeBaseStoreId,
-                activeBaseChunkSegments);
+                ImmutableSet.copyOf(activeBaseChunkSegments));
+        List<BaselineRecord> rankedBaselines =
+            LocalSkycacheMetadataStore.rankCompatibleBaselines(allBaselines, query);
 
         BaselineRecord candidateSelected = null;
         WorkspaceDiff candidateDiff = null;
@@ -418,6 +424,12 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
         if (candidateSelected == null || candidateDiff == null) {
           baseline = null;
           diffFromBaseline = null;
+          missState =
+              allBaselines.isEmpty()
+                  ? BaselineMissReport.State.NO_MANIFESTS
+                  : rankedBaselines.isEmpty()
+                      ? BaselineMissReport.State.ALL_REJECTED
+                      : BaselineMissReport.State.DIFF_FAILED;
           break;
         }
 
@@ -447,6 +459,7 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
                   candidateSelected.snapshotDigest(), /* returnNullOnMissing= */ true);
           baseline = candidateSelected;
           diffFromBaseline = candidateDiff;
+          missState = BaselineMissReport.State.INVALIDATION_DATA_MISSING;
           break;
         }
       }
@@ -460,12 +473,10 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
                 Event.info(
                     String.format(
                         "Local Skycache v2 download: no compatible primed baseline found in %s"
-                            + " (requested=%s, config=%s); falling back to local evaluation.",
+                            + "; falling back to local evaluation. %s",
                         describeDirs,
-                        options.getSkycacheBaselineCommit().isEmpty()
-                            ? "<auto>"
-                            : options.getSkycacheBaselineCommit(),
-                        configAndStarlarkHash.substring(0, 12))));
+                        BaselineMissReport.describe(
+                            missState, query, externalEnv.parts(), allBaselines))));
         return PreparedSession.disabledSession();
       }
 

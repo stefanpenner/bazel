@@ -18,6 +18,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSortedMap;
 import com.google.common.hash.Hashing;
 import com.google.devtools.build.lib.skyframe.serialization.FingerprintValueStore;
 import com.google.devtools.build.lib.skyframe.serialization.KeyBytesProvider;
@@ -1190,7 +1191,8 @@ public final class LocalDiskFingerprintValueStoreTest {
               },
               writerA::acquireExclusiveStoreLock,
               null,
-              null));
+              null,
+              ImmutableSortedMap.of()));
       assertThat(
               metaA.addTopLevelTargets(
                   "inv-repub",
@@ -2611,7 +2613,8 @@ public final class LocalDiskFingerprintValueStoreTest {
               store.writeLiveKeysFile(manifestFileId);
               publishedId.set(manifestFileId);
             },
-            null));
+            null,
+            ImmutableSortedMap.of()));
     assertThat(
             meta.addTopLevelTargets(
                 "inv-" + commit + "-" + cfgHash + "-" + String.join(",", targets),

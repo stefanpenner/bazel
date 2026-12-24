@@ -20,6 +20,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
@@ -1496,6 +1497,47 @@ public final class FilesystemValueCheckerTest {
 
     assertThat(result.changedKeysWithNewValues().keySet()).containsExactly(key1);
     assertThat(result.changedKeysWithoutNewValues()).containsExactly(key2);
+  }
+
+  @Test
+  public void getDirtyKeys_hermeticKey_throwsAndStopsWorkers() throws Exception {
+    SkyKey hermeticKey = () -> SkyFunctionName.createHermetic("HERMETIC");
+    SkyValueDirtinessChecker checkEverything =
+        new SkyValueDirtinessChecker() {
+          @Override
+          public boolean applies(SkyKey key) {
+            return true;
+          }
+
+          @Override
+          public SkyValue createNewValue(
+              SkyKey key, SyscallCache syscallCache, @Nullable TimestampGranularityMonitor tsgm) {
+            return new SkyValue() {};
+          }
+        };
+    // Each key before the hermetic one starts a worker.
+    ImmutableMap<SkyKey, SkyValue> values =
+        ImmutableMap.of(
+            () -> SkyFunctionName.createNonHermetic("NONHERMETIC"),
+            new SkyValue() {},
+            hermeticKey,
+            new SkyValue() {});
+    FilesystemValueChecker checker =
+        new FilesystemValueChecker(
+            /* tsgm= */ null,
+            SyscallCache.NO_CACHE,
+            XattrProviderOverrider.NO_OVERRIDE,
+            FSVC_THREADS_FOR_TEST);
+
+    assertThrows(
+        IllegalStateException.class, () -> checker.getDirtyKeys(values, checkEverything));
+
+    for (Thread thread : Thread.getAllStackTraces().keySet()) {
+      if (thread.getName().startsWith("FileSystem Value Invalidator")) {
+        thread.join(10_000);
+        assertThat(thread.isAlive()).isFalse();
+      }
+    }
   }
 
   private static ActionExecutionValue actionValue(Action action) {

@@ -222,7 +222,7 @@ public final class AnalysisCacheInvalidator {
   }
 
   // Keep in sync with SelectedEntrySerializer.upload and
-  // SkyValueRetrieverUtils.retrieveRemoteSkyValue.
+  // SkyValueRetrieverUtils.
   private static boolean hasTestOptions(SkyKey key) {
     BuildConfigurationKey configurationKey =
         switch (key) {

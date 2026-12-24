@@ -25,9 +25,11 @@ import static org.mockito.Mockito.mock;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ImmutableSortedMap;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
+import com.google.devtools.build.lib.actions.BuildFailedException;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.concurrent.safeexecutor.SafeExecutor;
 import com.google.devtools.build.lib.concurrent.safeexecutor.SafeExecutorOwner;
@@ -61,6 +63,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 import javax.annotation.Nullable;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -434,11 +437,334 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
     addOptions("--compilation_mode=opt");
     assertThat(buildAppCold(DOWNLOAD_MODE_OPTION)).isEqualTo("v1");
     assertContainsEvent("no compatible primed baseline found");
+    assertContainsEvent("rejected by: configuration=1");
     assertThat(localSkycache.openSegmentHandleCountForTesting()).isEqualTo(0);
 
     addOptions("--compilation_mode=fastbuild");
     assertThat(buildAppCold(DOWNLOAD_MODE_OPTION)).isEqualTo("v1");
     assertThat(hitConfiguredTargets()).contains("//app:one");
+  }
+
+  @Test
+  public void changedRepoEnv_missNamesVariableWithoutValue() throws Exception {
+    primeLocalSkycache();
+    addOptions("--repo_env=SKY_TOKEN=s3cret-one");
+    getSkyframeExecutor().resetEvaluator();
+    assertUploadSuccess("//app:one");
+
+    addOptions("--repo_env=SKY_TOKEN=s3cret-two");
+    assertThat(buildAppCold(DOWNLOAD_MODE_OPTION)).isEqualTo("v1");
+
+    assertContainsEvent("rejected by: externalEnv=2");
+    assertContainsEvent("externalEnv: env:SKY_TOKEN changed");
+    assertDoesNotContainEvent("s3cret");
+  }
+
+  @Test
+  public void missingOutput_cachedBuildRestoresIt() throws Exception {
+    primeLocalSkycache();
+    Files.delete(outputPath("//app:one"));
+
+    buildColdFromStore("//app:one");
+
+    assertOutputOnDisk("//app:one", "v1");
+  }
+
+  @Test
+  public void staleOutputOfRevertedEdit_cachedBuildReplacesIt() throws Exception {
+    primeLocalSkycache();
+    writePlatform("v2");
+    assertThat(buildAppCold(OFF_MODE_OPTION)).isEqualTo("v2");
+    git("checkout", "-q", "--", ".");
+
+    buildColdFromStore("//app:one");
+
+    assertOutputOnDisk("//app:one", "v1");
+  }
+
+  @Test
+  public void intactOutputs_keepActionHits() throws Exception {
+    primeOutputKinds();
+    ImmutableSortedMap<String, String> primed = filesOnDisk();
+
+    buildColdFromStore("//kinds:all");
+
+    assertThat(filterKeys(getSkycacheListener().getCacheHits(), ActionLookupData.class))
+        .isNotEmpty();
+    assertThat(filterKeys(getSkycacheListener().getCacheMisses(), ActionLookupData.class))
+        .isEmpty();
+    assertThat(filesOnDisk()).isEqualTo(primed);
+  }
+
+  @Test
+  public void allOutputKindsMissing_cachedBuildRestoresThem() throws Exception {
+    primeOutputKinds();
+    ImmutableSortedMap<String, String> primed = filesOnDisk();
+    getOutputDirectory("//kinds:all").deleteTree();
+
+    buildColdFromStore("//kinds:all");
+
+    assertThat(filesOnDisk()).isEqualTo(primed);
+  }
+
+  /** Damages one output file at a time, in each way that a build can meet. */
+  @Test
+  public void eachOutputDamaged_cachedBuildRestoresIt() throws Exception {
+    primeOutputKinds();
+    ImmutableSortedMap<String, String> primed = filesOnDisk();
+    Path root = outputRoot();
+
+    for (String name : primed.keySet()) {
+      for (Damage damage : Damage.values()) {
+        damage.apply(root.resolve(name));
+        buildColdFromStore("//kinds:all");
+        assertWithMessage("%s after %s", name, damage).that(filesOnDisk()).isEqualTo(primed);
+      }
+    }
+  }
+
+  @Test
+  public void extraFileInTree_cachedBuildRemovesIt() throws Exception {
+    primeOutputKinds();
+    ImmutableSortedMap<String, String> primed = filesOnDisk();
+    Path tree = outputRoot().resolve("all_tree");
+    tree.toFile().setWritable(true);
+    Files.writeString(tree.resolve("extra"), "extra");
+
+    buildColdFromStore("//kinds:all");
+
+    assertThat(filesOnDisk()).isEqualTo(primed);
+  }
+
+  @Test
+  public void outputDeletedAfterCachedBuild_nextBuildRestoresIt() throws Exception {
+    primeLocalSkycache();
+    buildColdFromStore("//app:one");
+    Files.delete(outputPath("//app:one"));
+
+    buildTarget("//app:one");
+
+    assertOutputOnDisk("//app:one", "v1");
+  }
+
+  /** An action that misses needs its inputs on disk, although a cached value supplies them. */
+  @Test
+  public void missingInputOfMissedAction_cachedBuildRestoresIt() throws Exception {
+    primeOutputKinds();
+    ImmutableSortedMap<String, String> primed = filesOnDisk();
+    Files.delete(outputRoot().resolve("all_shell.txt"));
+    Files.delete(outputRoot().resolve("all_user.txt"));
+
+    buildColdFromStore("//kinds:all");
+
+    assertThat(filesOnDisk()).isEqualTo(primed);
+  }
+
+  /** No target requests the output of an action that only the runfiles contain. */
+  @Test
+  public void missingRunfile_cachedBuildRestoresIt() throws Exception {
+    useLocalSkycache();
+    write(
+        "tool/rule.bzl",
+        """
+        def _tool_impl(ctx):
+            data = ctx.actions.declare_file(ctx.label.name + "_data.txt")
+            ctx.actions.run_shell(outputs = [data], command = "echo data > " + data.path)
+            exe = ctx.actions.declare_file(ctx.label.name)
+            ctx.actions.write(exe, "exe", is_executable = True)
+            return [DefaultInfo(executable = exe, runfiles = ctx.runfiles([data]))]
+        tool = rule(implementation = _tool_impl, executable = True)
+        """);
+    write("tool/BUILD", "load(':rule.bzl', 'tool')", "tool(name = 'tool')");
+    commitWorkspace();
+    assertUploadSuccess("//tool:tool");
+    Path data = outputPath("//tool:tool").resolveSibling("tool_data.txt");
+    assertThat(Files.readString(data)).isEqualTo("data\n");
+    Files.delete(data);
+
+    buildColdFromStore("//tool:tool");
+
+    assertThat(Files.readString(data)).isEqualTo("data\n");
+  }
+
+  /** An action that deletes the output of another action defeats the check of that output. */
+  @Test
+  public void outputDeletedDuringCachedBuild_failsBuild() throws Exception {
+    useLocalSkycache();
+    write(
+        "rogue/rule.bzl",
+        """
+        def _rogue_impl(ctx):
+            victim = ctx.actions.declare_file("victim.txt")
+            ctx.actions.run_shell(outputs = [victim], command = "echo v > " + victim.path)
+            rogue = ctx.actions.declare_file("rogue.txt")
+            ctx.actions.run_shell(
+                inputs = [victim],
+                outputs = [rogue],
+                command = "echo r > %s; rm -f %s" % (rogue.path, victim.path),
+                execution_requirements = {"no-sandbox": "1"},
+            )
+            return [DefaultInfo(files = depset([rogue, victim]))]
+        rogue = rule(implementation = _rogue_impl)
+        """);
+    write("rogue/BUILD", "load(':rule.bzl', 'rogue')", "rogue(name = 'rogue')");
+    commitWorkspace();
+    assertUploadSuccess("//rogue:rogue");
+    getOutputDirectory("//rogue:rogue").deleteTree();
+
+    assertThrows(BuildFailedException.class, () -> buildColdFromStore("//rogue:rogue"));
+
+    assertContainsEvent("victim.txt is not on disk after the build");
+  }
+
+  /** The ways in which an output on disk can differ from the cached metadata. */
+  private enum Damage {
+    DELETED,
+    SAME_SIZE_OTHER_BYTES,
+    OTHER_SIZE,
+    REPLACED_WITH_DIRECTORY;
+
+    private void apply(Path path) throws IOException {
+      path.getParent().toFile().setWritable(true);
+      if (Files.isSymbolicLink(path)) {
+        Files.delete(path);
+        switch (this) {
+          case DELETED -> {}
+          case SAME_SIZE_OTHER_BYTES, OTHER_SIZE ->
+              Files.createSymbolicLink(path, Path.of("elsewhere-" + this));
+          case REPLACED_WITH_DIRECTORY -> Files.createDirectory(path);
+        }
+        return;
+      }
+      byte[] content = Files.readAllBytes(path);
+      Files.delete(path);
+      switch (this) {
+        case DELETED -> {}
+        case SAME_SIZE_OTHER_BYTES -> {
+          if (content.length > 0) {
+            content[0] ^= 1;
+          }
+          Files.write(path, content);
+        }
+        case OTHER_SIZE -> Files.write(path, Arrays.copyOf(content, content.length + 1));
+        case REPLACED_WITH_DIRECTORY -> Files.createDirectory(path);
+      }
+    }
+  }
+
+  /** Primes the store with a target that has each kind of output. */
+  private void primeOutputKinds() throws Exception {
+    useLocalSkycache();
+    write(
+        "kinds/rule.bzl",
+        """
+        def _kinds_impl(ctx):
+            def declare(suffix):
+                return ctx.actions.declare_file(ctx.label.name + suffix)
+
+            written = declare("_written.txt")
+            ctx.actions.write(written, "written")
+            template = declare("_template.txt")
+            ctx.actions.expand_template(
+                template = ctx.file.template,
+                output = template,
+                substitutions = {"@X@": "expanded"},
+            )
+            shell = declare("_shell.txt")
+            ctx.actions.run_shell(outputs = [shell], command = "echo shell > " + shell.path)
+            pair = [declare("_pair1.txt"), declare("_pair2.txt")]
+            ctx.actions.run_shell(
+                outputs = pair,
+                command = "echo 1 > %s; echo 2 > %s" % (pair[0].path, pair[1].path),
+            )
+            user = declare("_user.txt")
+            ctx.actions.run_shell(
+                inputs = [shell],
+                outputs = [user],
+                command = "cat %s %s > %s" % (shell.path, shell.path, user.path),
+            )
+            tree = ctx.actions.declare_directory(ctx.label.name + "_tree")
+            ctx.actions.run_shell(
+                outputs = [tree],
+                command = "mkdir -p {0}/sub; echo a > {0}/a; echo b > {0}/sub/b".format(tree.path),
+            )
+            link = declare("_link.txt")
+            ctx.actions.symlink(output = link, target_file = shell)
+            dangling = ctx.actions.declare_symlink(ctx.label.name + "_dangling")
+            ctx.actions.symlink(output = dangling, target_path = "no/such/file")
+            return [DefaultInfo(files = depset(
+                [written, template, shell, user, tree, link, dangling] + pair,
+            ))]
+        kinds = rule(implementation = _kinds_impl, attrs = {
+            "template": attr.label(allow_single_file = True),
+        })
+        """);
+    write("kinds/in.template", "@X@");
+    write("kinds/BUILD", "load(':rule.bzl', 'kinds')", "kinds(name = 'all', template = 'in.template')");
+    commitWorkspace();
+    assertUploadSuccess("//kinds:all");
+    assertThat(filesOnDisk().keySet())
+        .containsExactly(
+            "all_dangling",
+            "all_link.txt",
+            "all_pair1.txt",
+            "all_pair2.txt",
+            "all_shell.txt",
+            "all_template.txt",
+            "all_tree/a",
+            "all_tree/sub/b",
+            "all_user.txt",
+            "all_written.txt");
+  }
+
+  /** Builds {@code targets} with an empty graph and the store. */
+  private void buildColdFromStore(String... targets) throws Exception {
+    getSkyframeExecutor().resetEvaluator();
+    addOptions(DOWNLOAD_MODE_OPTION);
+    buildTarget(targets);
+  }
+
+  private Path outputPath(String target) throws Exception {
+    return Path.of(getOnlyElement(getArtifacts(target)).getPath().getPathString());
+  }
+
+  private com.google.devtools.build.lib.vfs.Path getOutputDirectory(String target)
+      throws Exception {
+    return getArtifacts(target).iterator().next().getPath().getParentDirectory();
+  }
+
+  private Path outputRoot() throws Exception {
+    return Path.of(getOutputDirectory("//kinds:all").getPathString());
+  }
+
+  private void assertOutputOnDisk(String target, String content) throws Exception {
+    Path path = outputPath(target);
+    var actionHits = filterKeys(getSkycacheListener().getCacheHits(), ActionLookupData.class);
+    assertWithMessage("%s exists, action hits: %s", path, actionHits)
+        .that(Files.exists(path))
+        .isTrue();
+    assertWithMessage("content of %s, action hits: %s", path, actionHits)
+        .that(Files.readString(path))
+        .isEqualTo(content);
+  }
+
+  /** The files of {@code //kinds:all} by name, each with its bytes or its symlink target. */
+  private ImmutableSortedMap<String, String> filesOnDisk() throws Exception {
+    Path root = outputRoot();
+    var files = ImmutableSortedMap.<String, String>naturalOrder();
+    if (!Files.exists(root)) {
+      return files.buildOrThrow();
+    }
+    try (Stream<Path> paths = Files.walk(root)) {
+      for (Path path : (Iterable<Path>) paths::iterator) {
+        if (Files.isSymbolicLink(path)) {
+          files.put(root.relativize(path).toString(), "-> " + Files.readSymbolicLink(path));
+        } else if (Files.isRegularFile(path)) {
+          files.put(root.relativize(path).toString(), Files.readString(path));
+        }
+      }
+    }
+    return files.buildOrThrow();
   }
 
   /** Primes the store with a package that globs over a subpackage, and with a user of a .bzl file. */
@@ -611,7 +937,7 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
           .that(misses)
           .containsExactlyElementsIn(expectedMisses);
       assertCachedOutputsMatchUncached(all);
-      restoreCommittedOutputs(all);
+      git("checkout", "-q", "--", ".");
     }
 
     for (int i = 0; i < size; i++) {
@@ -620,7 +946,7 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
       var unused = hitsAfterColdBuild(all);
       assertCachedOutputsMatchUncached(all);
       Files.delete(workspacePath(packages.get(i) + "/data/BUILD"));
-      restoreCommittedOutputs(all);
+      git("checkout", "-q", "--", ".");
     }
 
     for (int i = 0; i < size; i++) {
@@ -632,21 +958,8 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
         var unused = hitsAfterColdBuild(remaining);
         assertCachedOutputsMatchUncached(remaining);
       }
-      restoreCommittedOutputs(all);
+      git("checkout", "-q", "--", ".");
     }
-  }
-
-  /**
-   * Reverts the edits, and writes the outputs of the committed workspace to disk.
-   *
-   * <p>A cached action does not replace an output that an earlier build left on disk. So a stale
-   * output there would look like a stale cache entry.
-   */
-  private void restoreCommittedOutputs(String... targets) throws Exception {
-    git("checkout", "-q", "--", ".");
-    getSkyframeExecutor().resetEvaluator();
-    addOptions(OFF_MODE_OPTION);
-    buildTarget(targets);
   }
 
   /** The targets that still build after the BUILD file of {@code deleted} is gone. */

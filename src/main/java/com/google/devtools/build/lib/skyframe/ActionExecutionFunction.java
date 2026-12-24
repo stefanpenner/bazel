@@ -16,7 +16,7 @@ package com.google.devtools.build.lib.skyframe;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
-import static com.google.devtools.build.lib.skyframe.SkyValueRetrieverUtils.retrieveRemoteSkyValue;
+import static com.google.devtools.build.lib.skyframe.SkyValueRetrieverUtils.retrieveExecutionValue;
 
 import com.google.common.base.Joiner;
 import com.google.common.base.MoreObjects;
@@ -181,7 +181,11 @@ public class ActionExecutionFunction implements SkyFunction {
     if (remoteCachingDependencies.mode().isRetrievalEnabled()
         && !remoteCachingDependencies.getSkycacheAnalysisOnly()
         && !skyframeActionExecutor.shouldSkipRetrieval(actionLookupData)) {
-      switch (retrieveRemoteSkyValue(actionLookupData, env, remoteCachingDependencies)) {
+      switch (retrieveExecutionValue(
+          actionLookupData,
+          env,
+          remoteCachingDependencies,
+          skyframeActionExecutor.createCachedOutputValidator())) {
         case SkyValueRetriever.Restart _ -> {
           return null;
         }

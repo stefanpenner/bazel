@@ -37,4 +37,7 @@ enum MissReason {
   // All scheduling hashes were exhausted due to bad hash responses. This is
   // only set by the client.
   MISS_REASON_SCHEDULING_HASHES_EXHAUSTED = 8;
+  // The cached value describes outputs that differ from the ones on disk. This
+  // is only set by the client.
+  MISS_REASON_OUTPUT_MISMATCH = 9;
 }

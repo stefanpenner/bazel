@@ -15,7 +15,7 @@ package com.google.devtools.build.lib.skyframe;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.devtools.build.lib.skyframe.DependencyResolver.getPrioritizedDetailedExitCode;
-import static com.google.devtools.build.lib.skyframe.SkyValueRetrieverUtils.retrieveRemoteSkyValue;
+import static com.google.devtools.build.lib.skyframe.SkyValueRetrieverUtils.retrieveAnalysisValue;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Supplier;
@@ -255,7 +255,7 @@ final class AspectFunction implements SkyFunction {
 
     SkycacheReaderDepsProvider remoteCachingDependencies = cachingDependenciesSupplier.get();
     if (remoteCachingDependencies.mode().isRetrievalEnabled()) {
-      switch (retrieveRemoteSkyValue(key, env, remoteCachingDependencies)) {
+      switch (retrieveAnalysisValue(key, env, remoteCachingDependencies)) {
         case SkyValueRetriever.Restart _ -> {
           return null;
         }

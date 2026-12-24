@@ -26,6 +26,7 @@ import com.google.devtools.build.lib.cmdline.PackageIdentifier;
 import com.google.devtools.build.lib.pkgcache.PackageOptions;
 import com.google.devtools.build.lib.runtime.CommandEnvironment;
 import com.google.devtools.build.lib.runtime.CommonCommandOptions;
+import com.google.devtools.build.lib.skyframe.serialization.analysis.ExternalEnvHasher.ExternalEnv;
 import com.google.devtools.build.lib.util.EnvVar;
 import com.google.devtools.build.lib.util.StringEncoding;
 import java.io.ByteArrayOutputStream;
@@ -228,15 +229,17 @@ final class LocalSkycacheWorkspaceState {
    * <p>Throws {@link IOException} (fail-closed) if unsupported {@code --package_path} entries exist
    * (H8).
    */
-  static String computeExternalEnvHash(Path workspaceRoot, CommandEnvironment env)
+  static ExternalEnv computeExternalEnv(Path workspaceRoot, CommandEnvironment env)
       throws IOException {
-    Hasher hasher = Hashing.sha256().newHasher();
-    putLengthPrefixed(hasher, "format:v2");
-    putLengthPrefixed(hasher, "os:" + System.getProperty("os.name", ""));
-    putLengthPrefixed(hasher, "arch:" + System.getProperty("os.arch", ""));
+    ExternalEnvHasher hasher = new ExternalEnvHasher();
+    hasher.putLengthPrefixed("format:v2");
+    hasher.startPart("platform");
+    hasher.putLengthPrefixed("os:" + System.getProperty("os.name", ""));
+    hasher.putLengthPrefixed("arch:" + System.getProperty("os.arch", ""));
 
     // H8 & H10: PackageOptions (--package_path, --deleted_packages, --default_visibility).
     PackageOptions pkgOptions = env.getOptions().getOptions(PackageOptions.class);
+    hasher.startPart("packageOptions");
     if (pkgOptions != null) {
       List<String> packagePath = pkgOptions.getPackagePath();
       if (packagePath != null) {
@@ -246,20 +249,18 @@ final class LocalSkycacheWorkspaceState {
                 "Local Skycache requires default --package_path=%workspace%; unsupported entry: "
                     + rootSpec);
           }
-          putLengthPrefixed(hasher, "pkg_path:" + rootSpec);
+          hasher.putLengthPrefixed("pkg_path:" + rootSpec);
         }
       }
       TreeSet<String> deletedPkgs = new TreeSet<>();
       for (PackageIdentifier pkgId : pkgOptions.getDeletedPackagesOrEmptySet()) {
         deletedPkgs.add(pkgId.getCanonicalForm());
       }
-      putLengthPrefixed(hasher, "deleted_pkgs_count:" + deletedPkgs.size());
+      hasher.putLengthPrefixed("deleted_pkgs_count:" + deletedPkgs.size());
       for (String dp : deletedPkgs) {
-        putLengthPrefixed(hasher, "deleted_pkg:" + dp);
+        hasher.putLengthPrefixed("deleted_pkg:" + dp);
       }
-      putLengthPrefixed(
-          hasher,
-          "default_vis:" + String.valueOf(pkgOptions.getDefaultVisibility()));
+      hasher.putLengthPrefixed("default_vis:" + String.valueOf(pkgOptions.getDefaultVisibility()));
     }
 
     // C2.1: Effective repository environments directly from CommandEnvironment.
@@ -275,7 +276,7 @@ final class LocalSkycacheWorkspaceState {
         explicitRepoEnv.put(name, effectiveRepoEnv.get(name));
       }
     }
-    hashSortedMap(hasher, "explicit_repo_env", explicitRepoEnv);
+    hashEnv(hasher, "explicit_repo_env", "repo_env:", explicitRepoEnv);
 
     TreeMap<String, String> stableRepoEnv = new TreeMap<>();
     for (Map.Entry<String, String> e : effectiveRepoEnv.entrySet()) {
@@ -293,21 +294,23 @@ final class LocalSkycacheWorkspaceState {
       }
       stableRepoEnv.put(k, e.getValue());
     }
-    hashSortedMap(hasher, "stable_repo_env", stableRepoEnv);
+    hashEnv(hasher, "stable_repo_env", "env:", stableRepoEnv);
 
     // C2.3: Command-line repository/module overrides (--override_repository, --override_module).
-    hashRepositoryOverrides(hasher, env);
+    checkNoRepositoryOverrides(env);
 
     // Hash all root external-repo manifest files + content-hash local_path_override directories.
     for (String rel : EXTERNAL_ENV_FILES) {
       Path file = workspaceRoot.resolve(rel);
-      putLengthPrefixed(hasher, "file:" + rel);
+      hasher.startPart("file:" + rel);
+      hasher.putLengthPrefixed("file:" + rel);
       if (Files.isSymbolicLink(file)) {
-        putLengthPrefixed(hasher, "symlink:" + Files.readSymbolicLink(file));
+        hasher.putLengthPrefixed("symlink:" + Files.readSymbolicLink(file));
       }
       if (Files.isRegularFile(file)) {
         byte[] content = Files.readAllBytes(file);
-        hasher.putInt(content.length).putBytes(content);
+        hasher.putInt(content.length);
+        hasher.putBytes(content);
         if (rel.equals("MODULE.bazel")) {
           hashLocalPathOverrides(workspaceRoot, new String(content, UTF_8), hasher);
         }
@@ -320,23 +323,27 @@ final class LocalSkycacheWorkspaceState {
     ImmutableMap<String, String> clientEnv = ImmutableMap.copyOf(env.getClientEnv());
     for (String var : RELEVANT_HOST_ENV_VARS) {
       String val = clientEnv.get(var);
-      putLengthPrefixed(hasher, "host_env:" + var);
-      putLengthPrefixed(hasher, val == null ? "<unset>" : "set:" + val);
+      hasher.startPart("host_env:" + var);
+      hasher.putLengthPrefixed("host_env:" + var);
+      hasher.putLengthPrefixed(val == null ? "<unset>" : "set:" + val);
     }
 
-    return hasher.hash().toString();
+    return hasher.finish();
   }
 
-  private static void hashSortedMap(Hasher hasher, String tag, Map<String, String> map) {
+  private static void hashEnv(
+      ExternalEnvHasher hasher, String tag, String partPrefix, Map<String, String> map) {
     TreeMap<String, String> sorted = new TreeMap<>(map);
-    putLengthPrefixed(hasher, tag + "_count:" + sorted.size());
+    hasher.endPart();
+    hasher.putLengthPrefixed(tag + "_count:" + sorted.size());
     for (Map.Entry<String, String> e : sorted.entrySet()) {
-      putLengthPrefixed(hasher, tag + "_k:" + e.getKey());
-      putLengthPrefixed(hasher, e.getValue() == null ? "<unset>" : "v:" + e.getValue());
+      hasher.startPart(partPrefix + e.getKey());
+      hasher.putLengthPrefixed(tag + "_k:" + e.getKey());
+      hasher.putLengthPrefixed(e.getValue() == null ? "<unset>" : "v:" + e.getValue());
     }
   }
 
-  private static void hashRepositoryOverrides(Hasher hasher, CommandEnvironment env)
+  private static void checkNoRepositoryOverrides(CommandEnvironment env)
       throws IOException {
     try {
       Class<?> repoOptsClass =
@@ -372,12 +379,13 @@ final class LocalSkycacheWorkspaceState {
    * symlink targets, entry types, executable bits, and directory membership; no blanket exclusions).
    */
   private static void hashLocalPathOverrides(
-      Path workspaceRoot, String moduleBazelContent, Hasher hasher) throws IOException {
+      Path workspaceRoot, String moduleBazelContent, ExternalEnvHasher hasher) throws IOException {
     Matcher m = LOCAL_PATH_OVERRIDE_PATTERN.matcher(moduleBazelContent);
     while (m.find()) {
       String overridePathStr = m.group(1);
       Path overrideDir = workspaceRoot.resolve(overridePathStr).normalize();
-      putLengthPrefixed(hasher, "local_override:" + overridePathStr);
+      hasher.startPart("local_override:" + overridePathStr);
+      hasher.putLengthPrefixed("local_override:" + overridePathStr);
       if (!Files.isDirectory(overrideDir)) {
         hasher.putInt(-1);
         continue;
@@ -390,15 +398,16 @@ final class LocalSkycacheWorkspaceState {
       hasher.putInt(paths.size());
       for (Path p : paths) {
         Path rel = overrideDir.relativize(p);
-        putLengthPrefixed(hasher, rel.toString());
+        hasher.putLengthPrefixed(rel.toString());
         if (Files.isSymbolicLink(p)) {
-          putLengthPrefixed(hasher, "L:" + Files.readSymbolicLink(p));
+          hasher.putLengthPrefixed("L:" + Files.readSymbolicLink(p));
         } else if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
-          putLengthPrefixed(hasher, "D");
+          hasher.putLengthPrefixed("D");
         } else if (Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) {
-          putLengthPrefixed(hasher, Files.isExecutable(p) ? "FX" : "F");
+          hasher.putLengthPrefixed(Files.isExecutable(p) ? "FX" : "F");
           byte[] bytes = Files.readAllBytes(p);
-          hasher.putInt(bytes.length).putBytes(bytes);
+          hasher.putInt(bytes.length);
+          hasher.putBytes(bytes);
         } else {
           throw new IOException("Unsupported file type in local_path_override: " + p);
         }

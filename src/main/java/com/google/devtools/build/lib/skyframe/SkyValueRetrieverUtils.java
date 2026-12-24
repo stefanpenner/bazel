@@ -39,6 +39,7 @@ import com.google.devtools.build.skyframe.SkyFunction.Environment;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.Version;
+import javax.annotation.Nullable;
 
 /**
  * A wrapper around {@link SkyValueRetriever} to handle Bazel-on-Skyframe specific logic, metrics
@@ -46,8 +47,32 @@ import com.google.devtools.build.skyframe.Version;
  */
 public final class SkyValueRetrieverUtils {
 
-  public static RetrievalResult retrieveRemoteSkyValue(
-      SkyKey key, Environment env, SkycacheReaderDepsProvider analysisCachingDeps)
+  /** Retrieves the value of a configured target or an aspect. */
+  public static RetrievalResult retrieveAnalysisValue(
+      ActionLookupKey key, Environment env, SkycacheReaderDepsProvider analysisCachingDeps)
+      throws InterruptedException {
+    return retrieve(key, env, analysisCachingDeps, /* outputValidator= */ null);
+  }
+
+  /**
+   * Retrieves the value of an action or an artifact.
+   *
+   * <p>A value whose outputs are not on disk is a miss, so the build executes the action.
+   */
+  static RetrievalResult retrieveExecutionValue(
+      SkyKey key,
+      Environment env,
+      SkycacheReaderDepsProvider analysisCachingDeps,
+      CachedOutputValidator outputValidator)
+      throws InterruptedException {
+    return retrieve(key, env, analysisCachingDeps, checkNotNull(outputValidator));
+  }
+
+  private static RetrievalResult retrieve(
+      SkyKey key,
+      Environment env,
+      SkycacheReaderDepsProvider analysisCachingDeps,
+      @Nullable CachedOutputValidator outputValidator)
       throws InterruptedException {
     if (env.inErrorBubbling()) {
       // Remote retrieval during error bubbling causes incorrect error propagation. See b/449016469.
@@ -86,6 +111,11 @@ public final class SkyValueRetrieverUtils {
           retriever.tryRetrieve(env, new DefaultDependOnFutureShim(env), client, key, state);
       retrievalResult =
           maybeUnwrapVersionedSkyValue(key, retrievalResult, env, analysisCachingDeps);
+      if (outputValidator != null
+          && retrievalResult instanceof RetrievedValue(SkyValue value)
+          && !outputValidator.matchesDisk(key, value)) {
+        retrievalResult = state.rejectRetrievedValue(MissReason.MISS_REASON_OUTPUT_MISMATCH);
+      }
       if ((retrievalResult instanceof RetrievedValue || retrievalResult instanceof NoCachedData)
           && state.markResultRecorded()) {
         analysisCachingDeps.recordRetrievalResult(

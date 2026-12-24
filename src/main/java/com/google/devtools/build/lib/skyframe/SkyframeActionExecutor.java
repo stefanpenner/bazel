@@ -493,6 +493,14 @@ public final class SkyframeActionExecutor {
         : OutputPermissions.READONLY;
   }
 
+  CachedOutputValidator createCachedOutputValidator() {
+    return new CachedOutputValidator(
+        getXattrProvider(),
+        outputService.getOutputChecker(),
+        /* fetchesRemoteOutputs= */ executorEngine.getContext(ImportantOutputHandler.class)
+            != null);
+  }
+
   XattrProvider getXattrProvider() {
     return checkNotNull(outputService.getXattrProvider(syscallCache));
   }

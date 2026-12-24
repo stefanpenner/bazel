@@ -16,6 +16,8 @@ package com.google.devtools.build.lib.skyframe.serialization.analysis;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ImmutableSortedMap;
 import com.google.common.hash.Hasher;
 import com.google.common.hash.Hashing;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.proto.TopLevelTargetsMatchStatus;
@@ -42,6 +44,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.function.Supplier;
@@ -66,6 +69,12 @@ import javax.annotation.Nullable;
 final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
 
   private static final String FORMAT_VERSION = "3";
+
+  /**
+   * Prefix of the manifest properties that hold the parts of the external environment. They only
+   * explain a miss, so the manifest checksum does not cover them.
+   */
+  private static final String EXTERNAL_ENV_PART_PREFIX = "externalEnvPart.";
 
   /** Package-private hook for deterministic manifest read I/O failure testing. */
   @FunctionalInterface
@@ -109,7 +118,8 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
       String targetsCsv,
       long createdAtMillis,
       String requiredBaseStoreId,
-      ImmutableList<String> requiredBaseChunkSegments) {}
+      ImmutableList<String> requiredBaseChunkSegments,
+      ImmutableSortedMap<String, String> externalEnvParts) {}
 
   @FunctionalInterface
   interface StoreLockAcquirer {
@@ -133,7 +143,8 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
       Callable<Boolean> postBuildConsistencyCheck,
       @Nullable StoreLockAcquirer storeLockAcquirer,
       @Nullable ManifestIdConsumer preLinkAction,
-      @Nullable ManifestIdConsumer postPublishAction) {
+      @Nullable ManifestIdConsumer postPublishAction,
+      ImmutableSortedMap<String, String> externalEnvParts) {
     UploadContext(
         String snapshotDigest,
         String baseCommitSha,
@@ -154,7 +165,8 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
           postBuildConsistencyCheck,
           null,
           null,
-          null);
+          null,
+          ImmutableSortedMap.of());
     }
 
     UploadContext(
@@ -179,7 +191,8 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
           postBuildConsistencyCheck,
           null,
           null,
-          null);
+          null,
+          ImmutableSortedMap.of());
     }
 
     UploadContext(
@@ -204,7 +217,8 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
           postBuildConsistencyCheck,
           null,
           null,
-          null);
+          null,
+          ImmutableSortedMap.of());
     }
   }
 
@@ -412,6 +426,8 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
         props.setProperty("requiredBaseStoreId", requiredBaseStoreId);
         props.setProperty("requiredBaseChunkSegments", requiredBaseSegmentsCsv);
       }
+      ctx.externalEnvParts()
+          .forEach((name, digest) -> props.setProperty(EXTERNAL_ENV_PART_PREFIX + name, digest));
       props.setProperty("manifestSha256", manifestSha);
 
       String manifestFileId =
@@ -794,10 +810,21 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
           targetsCsv,
           createdAt,
           requiredBaseStoreId,
-          segBuilder.build());
+          segBuilder.build(),
+          readExternalEnvParts(props));
     } catch (IllegalArgumentException ignored) {
       return null;
     }
+  }
+
+  private static ImmutableSortedMap<String, String> readExternalEnvParts(Properties props) {
+    TreeMap<String, String> parts = new TreeMap<>();
+    for (String key : props.stringPropertyNames()) {
+      if (key.startsWith(EXTERNAL_ENV_PART_PREFIX)) {
+        parts.put(key.substring(EXTERNAL_ENV_PART_PREFIX.length()), props.getProperty(key));
+      }
+    }
+    return ImmutableSortedMap.copyOf(parts);
   }
 
   static String computeManifestFileId(
@@ -983,16 +1010,17 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
     List<BaselineRecord> ranked =
         rankCompatibleBaselines(
             candidates,
-            bazelVersion,
-            configurationHash,
-            externalEnvHash,
-            workspacePrefix,
-            useFakeStampData,
-            currentHeadCommit,
-            requestedBaselineCommit,
-            currentDirtyHash,
-            activeBaseStoreId,
-            activeBaseChunkSegments);
+            new BaselineQuery(
+                bazelVersion,
+                configurationHash,
+                externalEnvHash,
+                workspacePrefix,
+                useFakeStampData,
+                currentHeadCommit,
+                requestedBaselineCommit,
+                currentDirtyHash,
+                activeBaseStoreId,
+                ImmutableSet.copyOf(activeBaseChunkSegments)));
     return ranked.isEmpty() ? null : ranked.get(0);
   }
 
@@ -1000,67 +1028,27 @@ final class LocalSkycacheMetadataStore implements RemoteAnalysisMetadataWriter {
    * Filters and ranks compatible baseline manifests across local and read-only base layers.
    *
    * <p>Any delta manifest recording a non-empty {@code requiredBaseStoreId} is only compatible when
-   * {@code activeBaseStoreId} matches it AND {@code activeBaseChunkSegments} contains every chunk
+   * {@code query.baseStoreId()} matches it AND {@code query.baseChunkSegments()} contains every chunk
    * segment filename recorded in {@code requiredBaseChunkSegments}. This guarantees safety across
    * base rotation, base omission, and rollback to an older snapshot of the same store.
    */
   static List<BaselineRecord> rankCompatibleBaselines(
-      List<BaselineRecord> candidates,
-      String bazelVersion,
-      String configurationHash,
-      String externalEnvHash,
-      String workspacePrefix,
-      boolean useFakeStampData,
-      String currentHeadCommit,
-      String requestedBaselineCommit,
-      @Nullable String currentDirtyHash,
-      String activeBaseStoreId,
-      Collection<String> activeBaseChunkSegments) {
-    Set<String> availableBaseSegs = new HashSet<>(activeBaseChunkSegments);
+      List<BaselineRecord> candidates, BaselineQuery query) {
     List<BaselineRecord> compatible = new ArrayList<>();
     for (BaselineRecord rec : candidates) {
-      if (!rec.bazelVersion().equals(bazelVersion)) {
-        continue;
+      if (query.mismatches(rec).isEmpty()) {
+        compatible.add(rec);
       }
-      if (!rec.configurationHash().equals(configurationHash)) {
-        continue;
-      }
-      if (!rec.externalEnvHash().equals(externalEnvHash)) {
-        continue;
-      }
-      if (!rec.workspacePrefix().equals(workspacePrefix)) {
-        continue;
-      }
-      if (rec.useFakeStampData() != useFakeStampData) {
-        continue;
-      }
-      if (!rec.requiredBaseStoreId().isEmpty()) {
-        if (!rec.requiredBaseStoreId().equals(activeBaseStoreId)
-            || !availableBaseSegs.containsAll(rec.requiredBaseChunkSegments())) {
-          continue;
-        }
-      }
-      if (!rec.clean()) {
-        // Dirty baselines may ONLY match if the reader has the exact same dirty state hash!
-        if (currentDirtyHash == null || !rec.dirtyStateHash().equals(currentDirtyHash)) {
-          continue;
-        }
-      }
-      if (!requestedBaselineCommit.isEmpty()
-          && !rec.baseCommitSha().equals(requestedBaselineCommit)) {
-        continue;
-      }
-      compatible.add(rec);
     }
 
     compatible.sort(
         Comparator.comparingInt(
-                (BaselineRecord r) -> r.baseCommitSha().equals(currentHeadCommit) ? 0 : 1)
+                (BaselineRecord r) -> r.baseCommitSha().equals(query.headCommit()) ? 0 : 1)
             .thenComparingInt(
                 (BaselineRecord r) ->
                     (!r.clean()
-                            && currentDirtyHash != null
-                            && r.dirtyStateHash().equals(currentDirtyHash))
+                            && query.dirtyHash() != null
+                            && r.dirtyStateHash().equals(query.dirtyHash()))
                         ? 0
                         : 1)
             .thenComparing(Comparator.comparingLong(BaselineRecord::createdAtMillis).reversed()));

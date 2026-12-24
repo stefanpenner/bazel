@@ -135,15 +135,16 @@ final class LeafIdAssignment {
     return lookupAnalysisId(key);
   }
 
+  /** The ID of an analysis dependency on the existence of a file. */
+  int getAnalysisId(FileExistenceKey key) {
+    return lookupAnalysisId(key);
+  }
+
   /**
    * The ID of an analysis dependency on a directory listing.
    *
    * <p>There is no source-channel counterpart: a directory listing is never a source dependency.
    */
-  int getAnalysisId(FileExistenceKey key) {
-    return lookupAnalysisId(key);
-  }
-
   int getAnalysisId(DirectoryListingKey key) {
     return lookupAnalysisId(key);
   }

@@ -159,6 +159,13 @@ public final class SkyValueRetriever {
       this.lastTransitionTimestampNanos = startTimestampNanos;
     }
 
+    /** Turns a retrieved value into a miss that a Skyframe restart cannot revert. */
+    public synchronized NoCachedData rejectRetrievedValue(MissReason reason) {
+      NoCachedData miss = NoCachedData.of(reason);
+      state = miss;
+      return miss;
+    }
+
     private void transitionTo(SerializationState nextState) {
       long now = BlazeClock.nanoTime();
       SerializationState previousState;

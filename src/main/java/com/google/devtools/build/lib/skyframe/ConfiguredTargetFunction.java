@@ -16,7 +16,7 @@ package com.google.devtools.build.lib.skyframe;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.devtools.build.lib.analysis.config.BuildConfigurationValue.configurationIdMessage;
 import static com.google.devtools.build.lib.buildeventstream.BuildEventIdUtil.configurationIdMessage;
-import static com.google.devtools.build.lib.skyframe.SkyValueRetrieverUtils.retrieveRemoteSkyValue;
+import static com.google.devtools.build.lib.skyframe.SkyValueRetrieverUtils.retrieveAnalysisValue;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Stopwatch;
@@ -268,7 +268,7 @@ public final class ConfiguredTargetFunction implements SkyFunction {
 
     SkycacheReaderDepsProvider remoteCachingDependencies = cachingDependenciesSupplier.get();
     if (remoteCachingDependencies.mode().isRetrievalEnabled()) {
-      switch (retrieveRemoteSkyValue(configuredTargetKey, env, remoteCachingDependencies)) {
+      switch (retrieveAnalysisValue(configuredTargetKey, env, remoteCachingDependencies)) {
         case SkyValueRetriever.Restart _ -> {
           return null;
         }

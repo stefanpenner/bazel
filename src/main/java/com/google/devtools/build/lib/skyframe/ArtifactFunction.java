@@ -13,7 +13,7 @@
 // limitations under the License.
 package com.google.devtools.build.lib.skyframe;
 
-import static com.google.devtools.build.lib.skyframe.SkyValueRetrieverUtils.retrieveRemoteSkyValue;
+import static com.google.devtools.build.lib.skyframe.SkyValueRetrieverUtils.retrieveExecutionValue;
 
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Preconditions;
@@ -129,7 +129,11 @@ public final class ArtifactFunction implements SkyFunction {
     if (remoteCachingDependencies.mode().isRetrievalEnabled()
         && !remoteCachingDependencies.getSkycacheAnalysisOnly()
         && !actionExecutor.shouldSkipRetrieval(derivedArtifact.getGeneratingActionKey())) {
-      switch (retrieveRemoteSkyValue(artifact, env, remoteCachingDependencies)) {
+      switch (retrieveExecutionValue(
+          artifact,
+          env,
+          remoteCachingDependencies,
+          actionExecutor.createCachedOutputValidator())) {
         case SkyValueRetriever.Restart _ -> {
           return null;
         }

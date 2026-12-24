@@ -170,7 +170,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   record DirIdentity(
       Path canonicalPath,
       @Nullable Object dirFileKey,
-      @Nullable Object v5FileKey,
+      @Nullable Object v6FileKey,
       String storeId) {}
 
   /** Summary returned by {@link #compact} and {@link #compactWithLiveChunkGc}. */
@@ -593,7 +593,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       return true;
     }
     if (rootAttrs.isSymbolicLink() || !rootAttrs.isDirectory()) {
-      throw new IOException("Local analysis cache v5 root is not a directory: " + storeRoot);
+      throw new IOException("Local analysis cache v6 root is not a directory: " + storeRoot);
     }
     boolean hasChunks = directoryHasMatchingFilesStrict(chunksDir, "seg-*.pack");
     boolean hasManifests =
@@ -782,10 +782,10 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   static DirIdentity inspectDirIdentity(Path rawDir) throws IOException {
     Path canonical = resolveDeepestRealPath(rawDir);
     Object dirKey = readFileKeyOrNull(canonical);
-    Path v5 = canonical.resolve(FORMAT_VERSION_DIR);
-    Object v5Key = readFileKeyOrNull(v5);
-    String id = readStoreIdOrEmpty(v5);
-    return new DirIdentity(canonical, dirKey, v5Key, id);
+    Path v6 = canonical.resolve(FORMAT_VERSION_DIR);
+    Object v6Key = readFileKeyOrNull(v6);
+    String id = readStoreIdOrEmpty(v6);
+    return new DirIdentity(canonical, dirKey, v6Key, id);
   }
 
   @Nullable
@@ -800,8 +800,8 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     }
   }
 
-  static String readStoreIdOrEmpty(Path v5Root) {
-    Path idFile = v5Root.resolve(STORE_ID_FILENAME);
+  static String readStoreIdOrEmpty(Path v6Root) {
+    Path idFile = v6Root.resolve(STORE_ID_FILENAME);
     if (!Files.isRegularFile(idFile)) {
       return "";
     }
@@ -812,8 +812,8 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     }
   }
 
-  private static String ensureStoreId(Path v5Root, Path tmpDir) throws IOException {
-    Path idFile = v5Root.resolve(STORE_ID_FILENAME);
+  private static String ensureStoreId(Path v6Root, Path tmpDir) throws IOException {
+    Path idFile = v6Root.resolve(STORE_ID_FILENAME);
     if (Files.isSymbolicLink(idFile)) {
       throw new IOException("Local analysis cache store.id must not be a symbolic link: " + idFile);
     }
@@ -837,7 +837,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       }
       try {
         Files.createLink(idFile, tmp);
-        syncDirectoryRequired(v5Root);
+        syncDirectoryRequired(v6Root);
         return generated;
       } catch (FileAlreadyExistsException raced) {
         String existing = Files.readString(idFile, UTF_8).trim();

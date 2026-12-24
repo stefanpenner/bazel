@@ -16,6 +16,7 @@ package com.google.devtools.build.lib.skyframe;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 
+import com.google.common.base.Supplier;
 import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -27,6 +28,7 @@ import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.CompletionContext;
 import com.google.devtools.build.lib.actions.CompletionContext.PathResolverFactory;
 import com.google.devtools.build.lib.actions.EventReportingArtifacts;
+import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.ImportantOutputHandler;
 import com.google.devtools.build.lib.actions.ImportantOutputHandler.ImportantOutputException;
 import com.google.devtools.build.lib.actions.ImportantOutputHandler.LostArtifacts;
@@ -51,19 +53,25 @@ import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.ExtendedEventHandler.Postable;
 import com.google.devtools.build.lib.profiler.GoogleAutoProfilerUtils;
 import com.google.devtools.build.lib.profiler.ProfilerTask;
+import com.google.devtools.build.lib.server.FailureDetails.Execution;
+import com.google.devtools.build.lib.server.FailureDetails.Execution.Code;
+import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
 import com.google.devtools.build.lib.skyframe.ArtifactFunction.MissingArtifactValue;
 import com.google.devtools.build.lib.skyframe.ArtifactFunction.SourceArtifactException;
 import com.google.devtools.build.lib.skyframe.MetadataConsumerForMetrics.FilesMetricConsumer;
 import com.google.devtools.build.lib.skyframe.rewinding.ActionRewindException;
 import com.google.devtools.build.lib.skyframe.rewinding.ActionRewindStrategy;
 import com.google.devtools.build.lib.skyframe.rewinding.ActionRewindStrategy.RewindPlanResult;
+import com.google.devtools.build.lib.skyframe.serialization.analysis.SkycacheReaderDepsProvider;
 import com.google.devtools.build.lib.util.DetailedExitCode;
 import com.google.devtools.build.lib.util.Pair;
+import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.SkyFunctionException;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.SkyframeLookupResult;
+import java.io.IOException;
 import java.util.HashSet;
 import java.util.Set;
 import javax.annotation.Nullable;
@@ -130,6 +138,7 @@ public final class CompletionFunction<
   private final FilesMetricConsumer topLevelArtifactsMetric;
   private final ActionRewindStrategy actionRewindStrategy;
   private final BugReporter bugReporter;
+  private final Supplier<SkycacheReaderDepsProvider> cachingDependenciesSupplier;
 
   CompletionFunction(
       PathResolverFactory pathResolverFactory,
@@ -137,13 +146,15 @@ public final class CompletionFunction<
       SkyframeActionExecutor skyframeActionExecutor,
       FilesMetricConsumer topLevelArtifactsMetric,
       ActionRewindStrategy actionRewindStrategy,
-      BugReporter bugReporter) {
+      BugReporter bugReporter,
+      Supplier<SkycacheReaderDepsProvider> cachingDependenciesSupplier) {
     this.pathResolverFactory = checkNotNull(pathResolverFactory);
     this.completor = checkNotNull(completor);
     this.skyframeActionExecutor = checkNotNull(skyframeActionExecutor);
     this.topLevelArtifactsMetric = checkNotNull(topLevelArtifactsMetric);
     this.actionRewindStrategy = checkNotNull(actionRewindStrategy);
     this.bugReporter = checkNotNull(bugReporter);
+    this.cachingDependenciesSupplier = checkNotNull(cachingDependenciesSupplier);
   }
 
   @SuppressWarnings("unchecked") // Cast to KeyT
@@ -317,6 +328,25 @@ public final class CompletionFunction<
       return rewindPlanResult.toNullIfMissingDependenciesElseReset();
     }
 
+    Artifact absentOutput = findAbsentOutput(importantArtifacts, inputMap);
+    if (absentOutput != null) {
+      String message = absentOutput.prettyPrint() + " is not on disk after the build";
+      throw failTopLevelOutputs(
+          key,
+          value,
+          message,
+          DetailedExitCode.of(
+              FailureDetail.newBuilder()
+                  .setMessage(message)
+                  .setExecution(Execution.newBuilder().setCode(Code.ACTION_OUTPUTS_NOT_CREATED))
+                  .build()),
+          rootCauses,
+          ctx,
+          artifactsToBuild,
+          builtArtifacts,
+          env);
+    }
+
     Postable event = completor.createSucceeded(key, value, ctx, artifactsToBuild, env);
     checkStored(event, key);
     env.getListener().post(event);
@@ -438,13 +468,90 @@ public final class CompletionFunction<
           builtArtifacts,
           env);
     } catch (ActionRewindException | ImportantOutputException e) {
-      LabelCause cause = new LabelCause(label, e.getDetailedExitCode());
-      rootCauses = NestedSetBuilder.fromNestedSet(rootCauses).add(cause).build();
-      env.getListener().handle(completor.getRootCauseError(key, value, cause, env));
-      skyframeActionExecutor.recordExecutionError();
-      postFailedEvent(key, value, rootCauses, ctx, artifactsToBuild, builtArtifacts, env);
-      throw new CompletionFunctionException(
-          new TopLevelOutputException(e.getMessage(), e.getDetailedExitCode()));
+      throw failTopLevelOutputs(
+          key,
+          value,
+          e.getMessage(),
+          e.getDetailedExitCode(),
+          rootCauses,
+          ctx,
+          artifactsToBuild,
+          builtArtifacts,
+          env);
+    }
+  }
+
+  private CompletionFunctionException failTopLevelOutputs(
+      KeyT key,
+      ValueT value,
+      String message,
+      DetailedExitCode detailedExitCode,
+      NestedSet<Cause> rootCauses,
+      CompletionContext ctx,
+      ArtifactsToBuild artifactsToBuild,
+      Set<Artifact> builtArtifacts,
+      Environment env)
+      throws InterruptedException {
+    LabelCause cause = new LabelCause(key.actionLookupKey().getLabel(), detailedExitCode);
+    env.getListener().handle(completor.getRootCauseError(key, value, cause, env));
+    skyframeActionExecutor.recordExecutionError();
+    postFailedEvent(
+        key,
+        value,
+        NestedSetBuilder.fromNestedSet(rootCauses).add(cause).build(),
+        ctx,
+        artifactsToBuild,
+        builtArtifacts,
+        env);
+    return new CompletionFunctionException(new TopLevelOutputException(message, detailedExitCode));
+  }
+
+  /**
+   * Returns a top-level output that must be on disk and is not, or null.
+   *
+   * <p>A build that retrieves cached values can succeed without the execution of an action, so only
+   * this check proves that the outputs exist. It costs one stat for each file.
+   */
+  @Nullable
+  private Artifact findAbsentOutput(
+      ImmutableCollection<Artifact> importantArtifacts, ActionInputMap inputMap)
+      throws InterruptedException {
+    SkycacheReaderDepsProvider cachingDependencies = cachingDependenciesSupplier.get();
+    if (!cachingDependencies.mode().isRetrievalEnabled()
+        || cachingDependencies.getSkycacheAnalysisOnly()) {
+      return null;
+    }
+    for (Artifact artifact : importantArtifacts) {
+      if (artifact.isSourceArtifact() || artifact.isRunfilesTree()) {
+        continue;
+      }
+      if (!artifact.isTreeArtifact()) {
+        if (isAbsent(artifact, inputMap.getInputMetadata(artifact))) {
+          return artifact;
+        }
+        continue;
+      }
+      TreeArtifactValue tree = inputMap.getTreeMetadata(artifact);
+      if (tree == null) {
+        continue;
+      }
+      for (var child : tree.getChildValues().entrySet()) {
+        if (isAbsent(child.getKey(), child.getValue())) {
+          return child.getKey();
+        }
+      }
+    }
+    return null;
+  }
+
+  private static boolean isAbsent(Artifact artifact, @Nullable FileArtifactValue metadata) {
+    if (metadata == null || metadata.isRemote() || metadata.isInMemoryOutput()) {
+      return false;
+    }
+    try {
+      return !artifact.getPath().exists(Symlinks.NOFOLLOW);
+    } catch (IOException e) {
+      return true;
     }
   }
 
