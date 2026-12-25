@@ -102,8 +102,28 @@ final class LocalSkycacheRdepsWriter {
 
   private static final byte[] TGR1_MAGIC = new byte[] {'T', 'G', 'R', '1'};
   private static final int TGR1_VERSION = 1;
+  /**
+   * Allocation-free unsigned UTF-8 byte-order comparator (100% identical to
+   * {@code Arrays.compareUnsigned(a.getBytes(UTF_8), b.getBytes(UTF_8))}, falling back only if a
+   * UTF-16 surrogate/high-BMP char >= 0xD800 is encountered).
+   */
   private static final Comparator<String> UTF8_ORDER =
-      (a, b) -> Arrays.compareUnsigned(a.getBytes(UTF_8), b.getBytes(UTF_8));
+      (a, b) -> {
+        int lenA = a.length();
+        int lenB = b.length();
+        int lim = Math.min(lenA, lenB);
+        for (int i = 0; i < lim; i++) {
+          char ca = a.charAt(i);
+          char cb = b.charAt(i);
+          if (ca != cb) {
+            if (ca < 0xD800 && cb < 0xD800) {
+              return ca - cb;
+            }
+            return Arrays.compareUnsigned(a.getBytes(UTF_8), b.getBytes(UTF_8));
+          }
+        }
+        return lenA - lenB;
+      };
   private static final AtomicLong PUBLISH_SEQ = new AtomicLong(0);
 
   static final int FEAT_FILE_DEPS = 1 << 0;
@@ -2116,19 +2136,34 @@ final class LocalSkycacheRdepsWriter {
               return e.getValue().isEmpty();
             });
 
-    List<List<Integer>> pkgTargetsNew = new ArrayList<>(packages.size());
-    for (int i = 0; i < packages.size(); i++) {
-      pkgTargetsNew.add(new ArrayList<>());
-    }
-    for (int i = 0; i < numNew; i++) {
-      pkgTargetsNew.get(targets.get(i).pkgId).add(i);
-    }
-    int[] rdepsInDeg = new int[numNew];
-    for (int i = 0; i < numNew; i++) {
-      for (int v : targetRdepsAdj.get(i)) {
-        rdepsInDeg[v]++;
+    int[][] pkgTargetsArr = new int[packages.size()][];
+    {
+      int[] pkgCounts = new int[packages.size()];
+      for (int i = 0; i < numNew; i++) {
+        pkgCounts[targets.get(i).pkgId]++;
+      }
+      for (int i = 0; i < packages.size(); i++) {
+        pkgTargetsArr[i] = new int[pkgCounts[i]];
+        pkgCounts[i] = 0;
+      }
+      for (int i = 0; i < numNew; i++) {
+        int pid = targets.get(i).pkgId;
+        pkgTargetsArr[pid][pkgCounts[pid]++] = i;
       }
     }
+    int[][] rdepsIntAdj = new int[numNew][];
+    int[] rdepsInDeg = new int[numNew];
+    for (int i = 0; i < numNew; i++) {
+      List<Integer> row = targetRdepsAdj.get(i);
+      int[] arr = new int[row.size()];
+      for (int j = 0; j < arr.length; j++) {
+        int v = row.get(j);
+        arr[j] = v;
+        rdepsInDeg[v]++;
+      }
+      rdepsIntAdj[i] = arr;
+    }
+    SeedReducer reducer = new SeedReducer(numNew, pkgTargetsArr, rdepsIntAdj, rdepsInDeg);
 
     TreeMap<String, TreeSet<Integer>> fdPkgsNew = new TreeMap<>(UTF8_ORDER);
     TreeMap<String, TreeSet<Integer>> fdTgtsNew = new TreeMap<>(UTF8_ORDER);
@@ -2145,9 +2180,7 @@ final class LocalSkycacheRdepsWriter {
           nt.add(r);
         }
       }
-      fdTgtsNew.put(
-          e.getKey(),
-          reduceSeedSet(nt, np, pkgTargetsNew, targetRdepsAdj, rdepsInDeg, numNew));
+      fdTgtsNew.put(e.getKey(), reducer.reduce(nt, np));
     }
 
     TreeMap<String, TreeSet<Integer>> dirListPkgs = new TreeMap<>(UTF8_ORDER);
@@ -2173,8 +2206,7 @@ final class LocalSkycacheRdepsWriter {
     }
     for (Map.Entry<String, TreeSet<Integer>> e : dirListTgts.entrySet()) {
       Set<Integer> np = dirListPkgs.getOrDefault(e.getKey(), new TreeSet<>());
-      e.setValue(
-          reduceSeedSet(e.getValue(), np, pkgTargetsNew, targetRdepsAdj, rdepsInDeg, numNew));
+      e.setValue(reducer.reduce(e.getValue(), np));
     }
     for (Map.Entry<String, TreeSet<Integer>> e : includeRootTargets.entrySet()) {
       String norm = stripTrailingSlashes(e.getKey());
@@ -2244,10 +2276,7 @@ final class LocalSkycacheRdepsWriter {
         }
       }
       if (!nt.isEmpty()) {
-        extNew.put(
-            repo,
-            reduceSeedSet(
-                nt, Collections.emptySet(), pkgTargetsNew, targetRdepsAdj, rdepsInDeg, numNew));
+        extNew.put(repo, reducer.reduce(nt, Collections.emptySet()));
       }
     }
 
@@ -2321,66 +2350,175 @@ final class LocalSkycacheRdepsWriter {
       erAdj.add(new ArrayList<>(e.getValue()));
     }
 
-    ByteArrayOutputStream payload = new ByteArrayOutputStream(64 * 1024);
-    writeU64(payload, createdAtSecs);
-    writeLpStr(payload, baselineSha);
-    writeLpStr(payload, flagsHash);
+    UnsyncByteWriter payload = new UnsyncByteWriter(256 * 1024);
+    payload.writeU64(createdAtSecs);
+    payload.writeLpStr(baselineSha);
+    payload.writeLpStr(flagsHash);
 
-    writeU32(payload, strings.size());
+    payload.writeU32(strings.size());
     for (String s : strings) {
-      writeLpStr(payload, s);
+      payload.writeLpStr(s);
     }
-    writeU32Array(payload, pkgSids);
+    payload.writeU32Array(pkgSids);
 
-    writeU32(payload, numNew);
+    payload.writeU32(numNew);
     for (int i = 0; i < numNew; i++) {
       TargetRecord t = targets.get(i);
-      writeU32(payload, tgtLblSids[i]);
-      writeU32(payload, t.pkgId);
-      writeU32(payload, tgtRcSids[i]);
-      writeU32(payload, t.flags);
+      payload.writeU32(tgtLblSids[i]);
+      payload.writeU32(t.pkgId);
+      payload.writeU32(tgtRcSids[i]);
+      payload.writeU32(t.flags);
     }
-    writeCsr(payload, tgtTagSids);
-    writeCsr(payload, suiteAdj);
-    writeCsr(payload, targetRdepsAdj);
-    writeCsr(payload, prunedRdepsAdj);
+    payload.writeCsr(tgtTagSids);
+    payload.writeCsr(suiteAdj);
+    payload.writeCsr(targetRdepsAdj);
+    payload.writeCsr(prunedRdepsAdj);
 
-    writeU32Array(payload, fileSids);
-    writeCsrBitSets(payload, fileAdjBits);
+    payload.writeU32Array(fileSids);
+    payload.writeCsrBitSets(fileAdjBits);
 
-    writeU32Array(payload, pFileSids);
-    writeCsrBitSets(payload, pFileAdjBits);
+    payload.writeU32Array(pFileSids);
+    payload.writeCsrBitSets(pFileAdjBits);
 
-    writeU32Array(payload, fdSids);
-    writeCsr(payload, fdPkgAdj);
-    writeCsr(payload, fdTgtAdj);
+    payload.writeU32Array(fdSids);
+    payload.writeCsr(fdPkgAdj);
+    payload.writeCsr(fdTgtAdj);
 
-    writeU32Array(payload, dirSids);
-    writeCsr(payload, dLpAdj);
-    writeCsr(payload, dLtAdj);
-    writeCsr(payload, dItAdj);
-    writeCsr(payload, dTtAdj);
+    payload.writeU32Array(dirSids);
+    payload.writeCsr(dLpAdj);
+    payload.writeCsr(dLtAdj);
+    payload.writeCsr(dItAdj);
+    payload.writeCsr(dTtAdj);
 
-    writeU32Array(payload, erSids);
-    writeCsr(payload, erAdj);
+    payload.writeU32Array(erSids);
+    payload.writeCsr(erAdj);
 
-    ByteArrayOutputStream headerPrefix = new ByteArrayOutputStream(12);
-    headerPrefix.write(TGR1_MAGIC, 0, 4);
-    writeU32(headerPrefix, TGR1_VERSION);
-    writeU32(headerPrefix, featureFlags);
-    byte[] hdr12 = headerPrefix.toByteArray();
+    int bodyLen = payload.size();
+    byte[] out = new byte[16 + bodyLen];
+    System.arraycopy(TGR1_MAGIC, 0, out, 0, 4);
+    putU32Le(out, 4, TGR1_VERSION);
+    putU32Le(out, 8, featureFlags);
+    System.arraycopy(payload.backingArray(), 0, out, 16, bodyLen);
 
-    byte[] body = payload.toByteArray();
     CRC32 crc = new CRC32();
-    crc.update(hdr12);
-    crc.update(body);
-    int crcVal = (int) crc.getValue();
+    crc.update(out, 0, 12);
+    crc.update(out, 16, bodyLen);
+    putU32Le(out, 12, (int) crc.getValue());
+    return out;
+  }
 
-    ByteArrayOutputStream out = new ByteArrayOutputStream(16 + body.length);
-    out.write(hdr12, 0, 12);
-    writeU32(out, crcVal);
-    out.write(body, 0, body.length);
-    return out.toByteArray();
+  private static void putU32Le(byte[] dst, int off, int v) {
+    dst[off] = (byte) v;
+    dst[off + 1] = (byte) (v >>> 8);
+    dst[off + 2] = (byte) (v >>> 16);
+    dst[off + 3] = (byte) (v >>> 24);
+  }
+
+  /** Fast unsynchronized little-endian byte writer (avoids millions of synchronized BAOS writes). */
+  private static final class UnsyncByteWriter {
+    private byte[] buf;
+    private int pos;
+
+    UnsyncByteWriter(int initialCapacity) {
+      this.buf = new byte[initialCapacity];
+    }
+
+    int size() {
+      return pos;
+    }
+
+    byte[] backingArray() {
+      return buf;
+    }
+
+    private void ensure(int extra) {
+      int needed = pos + extra;
+      if (needed > buf.length) {
+        int next = Math.max(needed, buf.length << 1);
+        buf = Arrays.copyOf(buf, next);
+      }
+    }
+
+    void writeU32(int v) {
+      ensure(4);
+      buf[pos] = (byte) v;
+      buf[pos + 1] = (byte) (v >>> 8);
+      buf[pos + 2] = (byte) (v >>> 16);
+      buf[pos + 3] = (byte) (v >>> 24);
+      pos += 4;
+    }
+
+    void writeU64(long v) {
+      writeU32((int) v);
+      writeU32((int) (v >>> 32));
+    }
+
+    void writeLpStr(String s) {
+      byte[] b = s.getBytes(UTF_8);
+      ensure(4 + b.length);
+      putU32Le(buf, pos, b.length);
+      pos += 4;
+      System.arraycopy(b, 0, buf, pos, b.length);
+      pos += b.length;
+    }
+
+    void writeU32Array(int[] arr) {
+      ensure(4 + arr.length * 4);
+      putU32Le(buf, pos, arr.length);
+      pos += 4;
+      for (int v : arr) {
+        putU32Le(buf, pos, v);
+        pos += 4;
+      }
+    }
+
+    void writeCsr(List<List<Integer>> adj) {
+      int n = adj.size();
+      int total = 0;
+      ensure((n + 3) * 4);
+      putU32Le(buf, pos, n + 1);
+      pos += 4;
+      for (List<Integer> row : adj) {
+        putU32Le(buf, pos, total);
+        pos += 4;
+        total += row.size();
+      }
+      putU32Le(buf, pos, total);
+      pos += 4;
+      putU32Le(buf, pos, total);
+      pos += 4;
+      ensure(total * 4);
+      for (List<Integer> row : adj) {
+        for (int i = 0, sz = row.size(); i < sz; i++) {
+          putU32Le(buf, pos, row.get(i));
+          pos += 4;
+        }
+      }
+    }
+
+    void writeCsrBitSets(List<BitSet> adj) {
+      int n = adj.size();
+      int total = 0;
+      ensure((n + 3) * 4);
+      putU32Le(buf, pos, n + 1);
+      pos += 4;
+      for (BitSet row : adj) {
+        putU32Le(buf, pos, total);
+        pos += 4;
+        total += row.cardinality();
+      }
+      putU32Le(buf, pos, total);
+      pos += 4;
+      putU32Le(buf, pos, total);
+      pos += 4;
+      ensure(total * 4);
+      for (BitSet row : adj) {
+        for (int v = row.nextSetBit(0); v >= 0; v = row.nextSetBit(v + 1)) {
+          putU32Le(buf, pos, v);
+          pos += 4;
+        }
+      }
+    }
   }
 
   private static String stripTrailingSlashes(String s) {
@@ -2523,68 +2661,84 @@ final class LocalSkycacheRdepsWriter {
   }
 
   /**
-   * Cycle-safe transitive seed reduction: returns a minimal subset {@code reduced ⊆ seeds} such
-   * that {@code R*(coveredPkgs ∪ reduced) == R*(coveredPkgs ∪ seeds)} under {@code targetRdepsAdj}.
+   * Reusable primitive-array cycle-safe transitive seed reducer (zero per-call visited/queue
+   * allocations, zero Integer boxing during BFS).
    */
-  private static TreeSet<Integer> reduceSeedSet(
-      TreeSet<Integer> seeds,
-      Set<Integer> coveredPkgs,
-      List<List<Integer>> pkgTargetsNew,
-      List<List<Integer>> targetRdepsAdj,
-      int[] rdepsInDeg,
-      int numTargets) {
-    if (seeds.isEmpty()) {
-      return new TreeSet<>();
+  private static final class SeedReducer {
+    private final int numTargets;
+    private final int[][] pkgTargets;
+    private final int[][] rdepsAdj;
+    private final int[] rdepsInDeg;
+    private final int[] visitedStamp;
+    private final int[] queue;
+    private int stamp = 0;
+
+    SeedReducer(int numTargets, int[][] pkgTargets, int[][] rdepsAdj, int[] rdepsInDeg) {
+      this.numTargets = numTargets;
+      this.pkgTargets = pkgTargets;
+      this.rdepsAdj = rdepsAdj;
+      this.rdepsInDeg = rdepsInDeg;
+      this.visitedStamp = new int[numTargets];
+      this.queue = new int[Math.max(1, numTargets)];
     }
-    boolean[] visited = new boolean[numTargets];
-    ArrayDeque<Integer> q = new ArrayDeque<>();
-    for (int pid : coveredPkgs) {
-      for (int tid : pkgTargetsNew.get(pid)) {
-        if (!visited[tid]) {
-          visited[tid] = true;
-          q.add(tid);
-        }
+
+    TreeSet<Integer> reduce(TreeSet<Integer> seeds, Set<Integer> coveredPkgs) {
+      if (seeds.isEmpty()) {
+        return new TreeSet<>();
       }
-    }
-    while (!q.isEmpty()) {
-      int u = q.poll();
-      for (int v : targetRdepsAdj.get(u)) {
-        if (!visited[v]) {
-          visited[v] = true;
-          q.add(v);
-        }
-      }
-    }
-    List<Integer> ordered = new ArrayList<>();
-    for (int u : seeds) {
-      if (u >= 0 && u < numTargets && !visited[u]) {
-        ordered.add(u);
-      }
-    }
-    ordered.sort(
-        (a, b) -> {
-          int cmp = Integer.compare(rdepsInDeg[a], rdepsInDeg[b]);
-          return cmp != 0 ? cmp : Integer.compare(a, b);
-        });
-    TreeSet<Integer> reduced = new TreeSet<>();
-    for (int u : ordered) {
-      if (visited[u]) {
-        continue;
-      }
-      reduced.add(u);
-      visited[u] = true;
-      q.add(u);
-      while (!q.isEmpty()) {
-        int cur = q.poll();
-        for (int v : targetRdepsAdj.get(cur)) {
-          if (!visited[v]) {
-            visited[v] = true;
-            q.add(v);
+      int curStamp = ++stamp;
+      int head = 0;
+      int tail = 0;
+      for (int pid : coveredPkgs) {
+        for (int tid : pkgTargets[pid]) {
+          if (visitedStamp[tid] != curStamp) {
+            visitedStamp[tid] = curStamp;
+            queue[tail++] = tid;
           }
         }
       }
+      while (head < tail) {
+        int u = queue[head++];
+        for (int v : rdepsAdj[u]) {
+          if (visitedStamp[v] != curStamp) {
+            visitedStamp[v] = curStamp;
+            queue[tail++] = v;
+          }
+        }
+      }
+      List<Integer> ordered = new ArrayList<>();
+      for (int u : seeds) {
+        if (u >= 0 && u < numTargets && visitedStamp[u] != curStamp) {
+          ordered.add(u);
+        }
+      }
+      ordered.sort(
+          (a, b) -> {
+            int cmp = Integer.compare(rdepsInDeg[a], rdepsInDeg[b]);
+            return cmp != 0 ? cmp : Integer.compare(a, b);
+          });
+      TreeSet<Integer> reduced = new TreeSet<>();
+      for (int u : ordered) {
+        if (visitedStamp[u] == curStamp) {
+          continue;
+        }
+        reduced.add(u);
+        visitedStamp[u] = curStamp;
+        head = 0;
+        tail = 0;
+        queue[tail++] = u;
+        while (head < tail) {
+          int cur = queue[head++];
+          for (int v : rdepsAdj[cur]) {
+            if (visitedStamp[v] != curStamp) {
+              visitedStamp[v] = curStamp;
+              queue[tail++] = v;
+            }
+          }
+        }
+      }
+      return reduced;
     }
-    return reduced;
   }
 
   @Nullable
