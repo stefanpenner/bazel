@@ -355,7 +355,7 @@ public class DiskCacheClient {
                   actionResult =
                       ActionResult.parseFrom(legacyBytes, ExtensionRegistryLite.getEmptyRegistry());
                   try {
-                    packedAc.put(hash, legacyBytes);
+                    packedAc.putIfAbsent(hash, legacyBytes);
                   } catch (IOException ignored) {
                     // Best-effort transparent promotion from legacy loose ac/.
                   }

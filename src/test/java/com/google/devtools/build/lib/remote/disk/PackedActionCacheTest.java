@@ -429,6 +429,97 @@ public final class PackedActionCacheTest {
     }
   }
 
+  @Test
+  public void regression_tornIdxTailIsTruncatedBeforeNextPut() throws Exception {
+    java.nio.file.Path packDir = nioRoot.resolve(PackedActionCache.PACK_DIR_NAME);
+    String k1 = digestOf("torn-k1").getHash();
+    String k2 = digestOf("torn-k2").getHash();
+    try (PackedActionCache cache = new PackedActionCache(packDir)) {
+      cache.put(k1, "v1".getBytes(UTF_8));
+    }
+
+    // Inject an unaligned 17-byte torn tail on ac-1.idx (simulating a crash mid-append).
+    java.nio.file.Path idx1 = packDir.resolve("ac-1.idx");
+    Files.write(idx1, new byte[17], StandardOpenOption.APPEND);
+    assertThat(Files.size(idx1) % 128).isEqualTo(17);
+
+    // Next put MUST truncate the torn tail before appending k2, keeping exact 128B alignment.
+    try (PackedActionCache cache = new PackedActionCache(packDir)) {
+      cache.put(k2, "v2".getBytes(UTF_8));
+      assertThat(Files.size(idx1) % 128).isEqualTo(0);
+      assertThat(cache.get(k1)).isEqualTo("v1".getBytes(UTF_8));
+      assertThat(cache.get(k2)).isEqualTo("v2".getBytes(UTF_8));
+    }
+    // Separate reader from scratch must also see both k1 and k2 cleanly.
+    try (PackedActionCache freshReader = new PackedActionCache(packDir)) {
+      assertThat(freshReader.get(k1)).isEqualTo("v1".getBytes(UTF_8));
+      assertThat(freshReader.get(k2)).isEqualTo("v2".getBytes(UTF_8));
+    }
+  }
+
+  @Test
+  public void regression_putIfAbsentNeverOverwritesExistingUpload() throws Exception {
+    java.nio.file.Path packDir = nioRoot.resolve(PackedActionCache.PACK_DIR_NAME);
+    String key = digestOf("promote-race").getHash();
+    try (PackedActionCache cache = new PackedActionCache(packDir)) {
+      cache.put(key, "newer-upload".getBytes(UTF_8));
+      assertThat(cache.putIfAbsent(key, "stale-legacy".getBytes(UTF_8))).isFalse();
+      assertThat(cache.get(key)).isEqualTo("newer-upload".getBytes(UTF_8));
+    }
+    try (PackedActionCache freshReader = new PackedActionCache(packDir)) {
+      assertThat(freshReader.get(key)).isEqualTo("newer-upload".getBytes(UTF_8));
+    }
+  }
+
+  @Test
+  public void regression_gcExcludesAndCompactsNestedHashFunctionAcPack() throws Exception {
+    // Nested <root>/blake3/ac_pack must NEVER be deleted as loose files by GC.
+    java.nio.file.Path nestedPackDir = nioRoot.resolve("blake3").resolve(PackedActionCache.PACK_DIR_NAME);
+    String key = digestOf("nested-key").getHash();
+    try (PackedActionCache cache = new PackedActionCache(nestedPackDir)) {
+      cache.put(key, "nested-val".getBytes(UTF_8));
+    }
+
+    var gc =
+        new DiskCacheGarbageCollector(
+            root,
+            MoreExecutors.listeningDecorator(Executors.newFixedThreadPool(1)),
+            new DiskCacheGarbageCollector.CollectionPolicy(
+                Optional.of(10L * 1024 * 1024), Optional.of(Duration.ofDays(7))));
+    gc.run();
+
+    assertThat(Files.exists(nestedPackDir.resolve("ac.head"))).isTrue();
+    assertThat(Files.exists(nestedPackDir.resolve("ac.lock"))).isTrue();
+    try (PackedActionCache reader = new PackedActionCache(nestedPackDir)) {
+      assertThat(reader.get(key)).isEqualTo("nested-val".getBytes(UTF_8));
+    }
+  }
+
+  @Test
+  public void regression_tryTouchDoesNotRollBackNewerPut() throws Exception {
+    java.nio.file.Path packDir = nioRoot.resolve(PackedActionCache.PACK_DIR_NAME);
+    String key = digestOf("touch-race-key").getHash();
+    try (PackedActionCache reader = new PackedActionCache(packDir, 0);
+        PackedActionCache writer = new PackedActionCache(packDir, 0)) {
+      writer.put(key, "v1-old".getBytes(UTF_8));
+      // Prime reader's in-memory index at offset 0 (v1-old).
+      assertThat(reader.get(key)).isEqualTo("v1-old".getBytes(UTF_8));
+      PackedActionCache.IndexEntry staleV1Entry =
+          new PackedActionCache.IndexEntry(0L, "v1-old".getBytes(UTF_8).length, 1000L);
+
+      // Concurrent writer commits v2-new at a new offset.
+      writer.put(key, "v2-new".getBytes(UTF_8));
+
+      // Stale reader attempts tryTouch for v1-old's offset; must NOT roll back v2-new!
+      reader.tryTouch(key, 1L, staleV1Entry, System.currentTimeMillis());
+
+      assertThat(reader.get(key)).isEqualTo("v2-new".getBytes(UTF_8));
+    }
+    try (PackedActionCache freshReader = new PackedActionCache(packDir)) {
+      assertThat(freshReader.get(key)).isEqualTo("v2-new".getBytes(UTF_8));
+    }
+  }
+
   /** Child-JVM entry point for {@link #nemesis_multiProcessOsContention_realChildJvms}. */
   public static void main(String[] args) throws Exception {
     java.nio.file.Path packDir = java.nio.file.Path.of(args[0]);

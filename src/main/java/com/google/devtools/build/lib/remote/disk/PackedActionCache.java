@@ -63,14 +63,14 @@ final class PackedActionCache implements Closeable {
 
   static final String PACK_DIR_NAME = "ac_pack";
 
-  private static final int HEAD_MAGIC = 0x41435048; // "ACPH"
+  private static final int HEAD_MAGIC = 0x41435032; // "ACP2" (128B page-aligned idx)
   private static final int HEAD_BYTES = 16;
 
   private static final int REC_MAGIC = 0x41435031; // "ACP1"
   private static final int REC_HEADER_BYTES = 24;
 
   static final int MAX_KEY_BYTES = 64;
-  private static final int IDX_ENTRY_BYTES = 96;
+  private static final int IDX_ENTRY_BYTES = 128; // Divides 4096-byte OS page evenly (4096 % 128 == 0)
   private static final int MAX_VALUE_BYTES = 64 * 1024 * 1024;
 
   private static final long DEFAULT_TOUCH_INTERVAL_MS = Duration.ofHours(1).toMillis();
@@ -120,7 +120,7 @@ final class PackedActionCache implements Closeable {
     }
     for (int attempt = 0; attempt < 4; attempt++) {
       FileChannel datCh;
-      long gen;
+      long gen = -1;
       IndexEntry entry;
       try {
         synchronized (readerMonitor) {
@@ -131,12 +131,12 @@ final class PackedActionCache implements Closeable {
           if (datReadChannel == null || currentGen <= 0) {
             return null;
           }
+          gen = currentGen;
           entry = index.get(hash);
           if (entry == null) {
             return null;
           }
           datCh = datReadChannel;
-          gen = currentGen;
         }
 
         byte[] val = readAndVerifyRecord(datCh, hash, entry.dataOffset(), entry.valLen());
@@ -150,12 +150,27 @@ final class PackedActionCache implements Closeable {
       } catch (ClosedChannelException | NoSuchFileException e) {
         // Concurrent compaction unlinked the generation mid-open or mid-read; reload and retry.
       }
-      invalidateReader();
+      if (gen > 0) {
+        invalidateReader(gen);
+      }
     }
     return null;
   }
 
   void put(String hash, byte[] value) throws IOException {
+    putInternal(hash, value, /* onlyIfAbsent= */ false);
+  }
+
+  /**
+   * Stores {@code value} for {@code hash} only if {@code hash} does not currently exist in the
+   * active generation. Used for legacy {@code ac/} promotion so stale reads never overwrite newer
+   * uploads.
+   */
+  boolean putIfAbsent(String hash, byte[] value) throws IOException {
+    return putInternal(hash, value, /* onlyIfAbsent= */ true);
+  }
+
+  private boolean putInternal(String hash, byte[] value, boolean onlyIfAbsent) throws IOException {
     byte[] keyBytes = hash.getBytes(UTF_8);
     if (keyBytes.length == 0 || keyBytes.length > MAX_KEY_BYTES || value.length > MAX_VALUE_BYTES) {
       throw new IllegalArgumentException(
@@ -175,6 +190,10 @@ final class PackedActionCache implements Closeable {
 
       Path datPath = datPath(gen);
       Path idxPath = idxPath(gen);
+      if (onlyIfAbsent && hasKeyInGeneration(gen, idxPath, hash)) {
+        return false;
+      }
+
       long dataOffset;
       try (FileChannel datCh =
           FileChannel.open(
@@ -183,24 +202,40 @@ final class PackedActionCache implements Closeable {
         ByteBuffer recBuf = encodeRecord(keyBytes, value, nowMs);
         writeFully(datCh, recBuf);
       }
-      try (FileChannel idxCh =
-          FileChannel.open(
-              idxPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
-        ByteBuffer idxBuf = encodeIndexEntry(keyBytes, dataOffset, value.length, nowMs);
-        writeFully(idxCh, idxBuf);
-      }
+      appendAlignedIndexEntry(idxPath, encodeIndexEntry(keyBytes, dataOffset, value.length, nowMs));
 
       synchronized (readerMonitor) {
         if (currentGen == gen) {
           index.put(hash, new IndexEntry(dataOffset, value.length, nowMs));
         }
       }
+      return true;
     } finally {
       jvmLock.unlock();
     }
   }
 
-  private void tryTouch(String hash, long expectedGen, IndexEntry entry, long nowMs) {
+  private boolean hasKeyInGeneration(long gen, Path idxPath, String hash) throws IOException {
+    synchronized (readerMonitor) {
+      if (currentGen == gen && idxReadChannel != null) {
+        long idxSize = idxReadChannel.size();
+        if (idxSize >= indexedBytes + IDX_ENTRY_BYTES) {
+          indexedBytes = readIndexFrom(idxReadChannel, indexedBytes, index);
+        }
+        return index.containsKey(hash);
+      }
+    }
+    if (!Files.exists(idxPath)) {
+      return false;
+    }
+    Map<String, IndexEntry> diskMap = new HashMap<>();
+    try (FileChannel idxCh = FileChannel.open(idxPath, StandardOpenOption.READ)) {
+      readIndexFrom(idxCh, 0, diskMap);
+    }
+    return diskMap.containsKey(hash);
+  }
+
+  void tryTouch(String hash, long expectedGen, IndexEntry entry, long nowMs) {
     if (!jvmLock.tryLock()) {
       return;
     }
@@ -212,22 +247,53 @@ final class PackedActionCache implements Closeable {
       if (readHeadGeneration() != expectedGen) {
         return;
       }
-      byte[] keyBytes = hash.getBytes(UTF_8);
-      try (FileChannel idxCh =
-          FileChannel.open(idxPath(expectedGen), StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
-        ByteBuffer idxBuf =
-            encodeIndexEntry(keyBytes, entry.dataOffset(), entry.valLen(), nowMs);
-        writeFully(idxCh, idxBuf);
+      // Recheck the latest on-disk offset under ac.lock so a stale read never rolls back a newer put.
+      synchronized (readerMonitor) {
+        if (currentGen != expectedGen || idxReadChannel == null) {
+          return;
+        }
+        long idxSize = idxReadChannel.size();
+        if (idxSize >= indexedBytes + IDX_ENTRY_BYTES) {
+          indexedBytes = readIndexFrom(idxReadChannel, indexedBytes, index);
+        }
+        IndexEntry latest = index.get(hash);
+        if (latest == null || latest.dataOffset() != entry.dataOffset()) {
+          return;
+        }
       }
+      byte[] keyBytes = hash.getBytes(UTF_8);
+      appendAlignedIndexEntry(
+          idxPath(expectedGen),
+          encodeIndexEntry(keyBytes, entry.dataOffset(), entry.valLen(), nowMs));
       synchronized (readerMonitor) {
         if (currentGen == expectedGen) {
-          index.put(hash, new IndexEntry(entry.dataOffset(), entry.valLen(), nowMs));
+          IndexEntry cur = index.get(hash);
+          if (cur != null && cur.dataOffset() == entry.dataOffset()) {
+            index.put(hash, new IndexEntry(entry.dataOffset(), entry.valLen(), nowMs));
+          }
         }
       }
     } catch (IOException ignored) {
       // Touch is best-effort LRU refresh; never fail a cache hit because of it.
     } finally {
       jvmLock.unlock();
+    }
+  }
+
+  /**
+   * Truncates any unaligned torn tail on {@code idxPath} before writing a page-aligned 128-byte
+   * index entry so crashes during index writes can never misalign subsequent entries.
+   */
+  private static void appendAlignedIndexEntry(Path idxPath, ByteBuffer idxBuf) throws IOException {
+    try (FileChannel idxCh =
+        FileChannel.open(idxPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+      long size = idxCh.size();
+      long alignedEnd = size - (size % IDX_ENTRY_BYTES);
+      if (size != alignedEnd) {
+        idxCh.truncate(alignedEnd);
+      }
+      idxCh.position(alignedEnd);
+      writeFully(idxCh, idxBuf);
     }
   }
 
@@ -391,8 +457,11 @@ final class PackedActionCache implements Closeable {
     }
   }
 
-  private void invalidateReader() {
+  private void invalidateReader(long failedGen) {
     synchronized (readerMonitor) {
+      if (currentGen != failedGen) {
+        return;
+      }
       closeReaderChannelsLocked();
       currentGen = -1;
       indexedBytes = 0;
@@ -595,37 +664,44 @@ final class PackedActionCache implements Closeable {
     if (alignedEnd <= startOffset) {
       return startOffset;
     }
-    byte[] chunk = new byte[IDX_ENTRY_BYTES * 512]; // 48 KiB
+    byte[] chunk = new byte[IDX_ENTRY_BYTES * 512]; // 64 KiB (512 * 128B)
     long pos = startOffset;
     while (pos < alignedEnd) {
       int toRead = (int) Math.min(chunk.length, alignedEnd - pos);
       ByteBuffer buf = ByteBuffer.wrap(chunk, 0, toRead);
       int read = readFullyAt(idxCh, buf, pos);
       int complete = read - (read % IDX_ENTRY_BYTES);
+      int advanced = 0;
       for (int off = 0; off < complete; off += IDX_ENTRY_BYTES) {
-        int keyLen = chunk[off] & 0xFF;
-        if (keyLen == 0 || keyLen > MAX_KEY_BYTES) {
-          continue;
-        }
         ByteBuffer eb = ByteBuffer.wrap(chunk, off, IDX_ENTRY_BYTES).slice();
         int storedCrc = eb.getInt(88);
         CRC32 crc = new CRC32();
         crc.update(chunk, off, 88);
         if ((int) crc.getValue() != storedCrc) {
+          // If this is the final entry, it may be a transient in-flight write; stop advancing
+          // indexedBytes so the next read retries once the write finishes.
+          if (pos + off + IDX_ENTRY_BYTES == alignedEnd) {
+            return pos + advanced;
+          }
+          advanced = off + IDX_ENTRY_BYTES;
           continue;
         }
-        String key = new String(chunk, off + 4, keyLen, UTF_8);
-        long dataOffset = eb.getLong(68);
-        int valLen = eb.getInt(76);
-        long mtimeMs = eb.getLong(80);
-        if (dataOffset >= 0 && valLen >= 0 && valLen <= MAX_VALUE_BYTES) {
-          target.put(key, new IndexEntry(dataOffset, valLen, mtimeMs));
+        int keyLen = chunk[off] & 0xFF;
+        if (keyLen > 0 && keyLen <= MAX_KEY_BYTES) {
+          String key = new String(chunk, off + 4, keyLen, UTF_8);
+          long dataOffset = eb.getLong(68);
+          int valLen = eb.getInt(76);
+          long mtimeMs = eb.getLong(80);
+          if (dataOffset >= 0 && valLen >= 0 && valLen <= MAX_VALUE_BYTES) {
+            target.put(key, new IndexEntry(dataOffset, valLen, mtimeMs));
+          }
         }
+        advanced = off + IDX_ENTRY_BYTES;
       }
-      if (complete == 0) {
+      if (advanced == 0) {
         break;
       }
-      pos += complete;
+      pos += advanced;
     }
     return pos;
   }

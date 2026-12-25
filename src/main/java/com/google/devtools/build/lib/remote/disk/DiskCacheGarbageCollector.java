@@ -210,18 +210,19 @@ public final class DiskCacheGarbageCollector {
     long packTotalEntries = 0;
     long packDeletedEntries = 0;
     long packDeletedBytes = 0;
-    java.nio.file.Path nioAcPack =
-        java.nio.file.Path.of(root.getPathString()).resolve(PackedActionCache.PACK_DIR_NAME);
-    if (Files.isDirectory(nioAcPack)) {
-      Optional<Long> acBudget =
-          policy
-              .maxSizeBytes()
-              .map(limit -> Math.min(limit, Math.max(64L << 20, limit - remainingLooseBytes)));
-      PackedActionCache.CompactionStats packStats =
-          PackedActionCache.compactDirectory(nioAcPack, acBudget, policy.maxAge());
-      packTotalEntries = packStats.totalEntries();
-      packDeletedEntries = packStats.deletedEntries();
-      packDeletedBytes = packStats.deletedBytes();
+    long remainingBudgetBytes =
+        policy.maxSizeBytes().map(limit -> Math.max(0L, limit - remainingLooseBytes)).orElse(-1L);
+    for (Path packDir : scanner.getDiscoveredPackDirs()) {
+      java.nio.file.Path nioAcPack = java.nio.file.Path.of(packDir.getPathString());
+      if (Files.isDirectory(nioAcPack)) {
+        Optional<Long> acBudget =
+            policy.maxSizeBytes().isPresent() ? Optional.of(remainingBudgetBytes) : Optional.empty();
+        PackedActionCache.CompactionStats packStats =
+            PackedActionCache.compactDirectory(nioAcPack, acBudget, policy.maxAge());
+        packTotalEntries += packStats.totalEntries();
+        packDeletedEntries += packStats.deletedEntries();
+        packDeletedBytes += packStats.deletedBytes();
+      }
     }
 
     Duration elapsedTime = Duration.between(startTime, Instant.now());
@@ -238,6 +239,7 @@ public final class DiskCacheGarbageCollector {
   /** Lists all disk cache entries, performing I/O in parallel. */
   private final class EntryScanner extends AbstractQueueVisitor {
     private final ArrayList<Entry> entries = new ArrayList<>();
+    private final ArrayList<Path> discoveredPackDirs = new ArrayList<>();
 
     EntryScanner() {
       super(
@@ -258,6 +260,10 @@ public final class DiskCacheGarbageCollector {
       return entries;
     }
 
+    List<Path> getDiscoveredPackDirs() {
+      return discoveredPackDirs;
+    }
+
     private void visitDirectory(Path path) {
       try {
         for (Dirent dirent : path.readdir(Symlinks.NOFOLLOW)) {
@@ -275,9 +281,14 @@ public final class DiskCacheGarbageCollector {
                 entries.add(entry);
               }
             }
-          } else if (dirent.getType().equals(Dirent.Type.DIRECTORY)
-              && !excludedDirs.contains(childPath)) {
-            execute(() -> visitDirectory(childPath));
+          } else if (dirent.getType().equals(Dirent.Type.DIRECTORY)) {
+            if (dirent.getName().equals(PackedActionCache.PACK_DIR_NAME)) {
+              synchronized (discoveredPackDirs) {
+                discoveredPackDirs.add(childPath);
+              }
+            } else if (!excludedDirs.contains(childPath)) {
+              execute(() -> visitDirectory(childPath));
+            }
           }
           // Deliberately ignore other file types, which should never occur in a well-formed cache.
         }
