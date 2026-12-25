@@ -120,7 +120,7 @@ public class DiskCacheClient {
     tmpRoot.createDirectoryAndParents();
 
     PackedActionCache packed = null;
-    if (packedActionCache) {
+    if (packedActionCache && OS.getCurrent() != OS.WINDOWS) {
       java.nio.file.Path nioFnRoot = java.nio.file.Path.of(fnRoot.getPathString());
       if (Files.isDirectory(nioFnRoot)) {
         packed = new PackedActionCache(nioFnRoot.resolve(PackedActionCache.PACK_DIR_NAME));
