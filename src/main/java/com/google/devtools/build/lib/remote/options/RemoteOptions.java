@@ -549,6 +549,18 @@ public abstract class RemoteOptions extends CommonRemoteOptions {
 
   public abstract void setDiskCacheGcMaxAge(Duration value);
 
+  @Option(
+      name = "experimental_disk_cache_packed_ac",
+      defaultValue = "true",
+      documentationCategory = OptionDocumentationCategory.UNCATEGORIZED,
+      effectTags = {OptionEffectTag.UNKNOWN},
+      help =
+          "If enabled, stores local disk cache ActionCache entries in an append-only packed"
+              + " store under ac_pack/ instead of one file per action key under ac/.")
+  public abstract boolean getExperimentalDiskCachePackedAc();
+
+  public abstract void setExperimentalDiskCachePackedAc(boolean value);
+
   /** An enum for different levels of checks for concurrent changes. */
   public enum ConcurrentChangesCheckLevel {
     OFF,

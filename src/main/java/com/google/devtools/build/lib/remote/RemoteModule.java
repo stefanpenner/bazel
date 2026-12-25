@@ -825,7 +825,8 @@ public final class RemoteModule extends BlazeModule {
                   env.getWorkingDirectory(),
                   diskCachePath,
                   digestUtil,
-                  checkDiskCacheActionResultIntegrity);
+                  checkDiskCacheActionResultIntegrity,
+                  remoteOptions.getExperimentalDiskCachePackedAc());
         } catch (Exception e) {
           handleInitFailure(env, e, Code.CACHE_INIT_FAILURE);
           return false;
@@ -877,7 +878,8 @@ public final class RemoteModule extends BlazeModule {
                   env.getWorkingDirectory(),
                   diskCachePath,
                   digestUtil,
-                  checkDiskCacheActionResultIntegrity);
+                  checkDiskCacheActionResultIntegrity,
+                  remoteOptions.getExperimentalDiskCachePackedAc());
         } catch (Exception e) {
           handleInitFailure(env, e, Code.CACHE_INIT_FAILURE);
           return false;

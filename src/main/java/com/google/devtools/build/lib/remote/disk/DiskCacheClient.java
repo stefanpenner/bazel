@@ -42,6 +42,7 @@ import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.ExtensionRegistryLite;
+import com.google.protobuf.InvalidProtocolBufferException;
 import java.io.BufferedOutputStream;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
@@ -49,8 +50,10 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.Files;
 import java.util.UUID;
 import java.util.concurrent.Executors;
+import javax.annotation.Nullable;
 
 /**
  * An on-disk store for the remote action cache.
@@ -76,6 +79,7 @@ public class DiskCacheClient {
   private final ImmutableMap<Store, Path> storeRootMap;
   private final Path tmpRoot;
   private final boolean checkActionResultIntegrity;
+  @Nullable private final PackedActionCache packedAc;
 
   // Disk cache operations are almost entirely I/O-bound as digests are only computed as part of
   // I/O operations, so using virtual threads is appropriate.
@@ -92,6 +96,15 @@ public class DiskCacheClient {
    */
   public DiskCacheClient(Path root, DigestUtil digestUtil, boolean checkActionResultIntegrity)
       throws IOException {
+    this(root, digestUtil, checkActionResultIntegrity, /* packedActionCache= */ false);
+  }
+
+  public DiskCacheClient(
+      Path root,
+      DigestUtil digestUtil,
+      boolean checkActionResultIntegrity,
+      boolean packedActionCache)
+      throws IOException {
     this.checkActionResultIntegrity = checkActionResultIntegrity;
     Path fnRoot =
         isOldStyleDigestFunction(digestUtil.getDigestFunction())
@@ -105,6 +118,15 @@ public class DiskCacheClient {
 
     fnRoot.createDirectoryAndParents();
     tmpRoot.createDirectoryAndParents();
+
+    PackedActionCache packed = null;
+    if (packedActionCache) {
+      java.nio.file.Path nioFnRoot = java.nio.file.Path.of(fnRoot.getPathString());
+      if (Files.isDirectory(nioFnRoot)) {
+        packed = new PackedActionCache(nioFnRoot.resolve(PackedActionCache.PACK_DIR_NAME));
+      }
+    }
+    this.packedAc = packed;
   }
 
   /**
@@ -311,6 +333,50 @@ public class DiskCacheClient {
   }
 
   public ListenableFuture<ActionResult> downloadActionResult(ActionKey actionKey) {
+    if (packedAc != null && PackedActionCache.supportsKey(actionKey.digest().getHash())) {
+      return executorService.submit(
+          () -> {
+            String hash = actionKey.digest().getHash();
+            ActionResult actionResult = null;
+            byte[] raw = packedAc.get(hash);
+            if (raw != null) {
+              try {
+                actionResult =
+                    ActionResult.parseFrom(raw, ExtensionRegistryLite.getEmptyRegistry());
+              } catch (InvalidProtocolBufferException ignored) {
+                actionResult = null;
+              }
+            }
+            if (actionResult == null) {
+              Path legacyPath = toPath(actionKey.digest(), Store.AC);
+              if (refresh(legacyPath)) {
+                try (InputStream in = legacyPath.getInputStream()) {
+                  byte[] legacyBytes = in.readAllBytes();
+                  actionResult =
+                      ActionResult.parseFrom(legacyBytes, ExtensionRegistryLite.getEmptyRegistry());
+                  try {
+                    packedAc.put(hash, legacyBytes);
+                  } catch (IOException ignored) {
+                    // Best-effort transparent promotion from legacy loose ac/.
+                  }
+                } catch (FileNotFoundException | InvalidProtocolBufferException ignored) {
+                  actionResult = null;
+                }
+              }
+            }
+            if (actionResult == null) {
+              return null;
+            }
+            boolean allBlobsPresent =
+                refreshActionResult(
+                    actionResult, /* stopAtFirstMissing= */ checkActionResultIntegrity);
+            if (checkActionResultIntegrity && !allBlobsPresent) {
+              return null;
+            }
+            return actionResult;
+          });
+    }
+
     return Futures.transformAsync(
         // Update the mtime on the action result itself before any of the blobs it references.
         // This ensures that the blobs are always newer than the action result, so that trimming the
@@ -339,6 +405,10 @@ public class DiskCacheClient {
   public ListenableFuture<Void> uploadActionResult(ActionKey actionKey, ActionResult actionResult) {
     return executorService.submit(
         () -> {
+          if (packedAc != null && PackedActionCache.supportsKey(actionKey.digest().getHash())) {
+            packedAc.put(actionKey.digest().getHash(), actionResult.toByteArray());
+            return null;
+          }
           try (InputStream data = actionResult.toByteString().newInput()) {
             saveFile(actionKey.digest(), Store.AC, data);
           }
@@ -347,6 +417,9 @@ public class DiskCacheClient {
   }
 
   public void close() {
+    if (packedAc != null) {
+      packedAc.close();
+    }
     executorService.close();
   }
 

@@ -29,6 +29,7 @@ import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.Symlinks;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.Files;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -48,7 +49,8 @@ import java.util.concurrent.atomic.LongAdder;
  * interrupted at any time.
  */
 public final class DiskCacheGarbageCollector {
-  private static final ImmutableSet<String> EXCLUDED_DIRS = ImmutableSet.of("tmp", "gc");
+  private static final ImmutableSet<String> EXCLUDED_DIRS =
+      ImmutableSet.of("tmp", "gc", PackedActionCache.PACK_DIR_NAME);
 
   /**
    * Describes a disk cache entry.
@@ -202,13 +204,33 @@ public final class DiskCacheGarbageCollector {
     }
 
     DeletionStats deletionStats = deleter.await();
+
+    long totalLooseBytes = allEntries.stream().mapToLong(Entry::size).sum();
+    long remainingLooseBytes = Math.max(0L, totalLooseBytes - deletionStats.deletedBytes());
+    long packTotalEntries = 0;
+    long packDeletedEntries = 0;
+    long packDeletedBytes = 0;
+    java.nio.file.Path nioAcPack =
+        java.nio.file.Path.of(root.getPathString()).resolve(PackedActionCache.PACK_DIR_NAME);
+    if (Files.isDirectory(nioAcPack)) {
+      Optional<Long> acBudget =
+          policy
+              .maxSizeBytes()
+              .map(limit -> Math.min(limit, Math.max(64L << 20, limit - remainingLooseBytes)));
+      PackedActionCache.CompactionStats packStats =
+          PackedActionCache.compactDirectory(nioAcPack, acBudget, policy.maxAge());
+      packTotalEntries = packStats.totalEntries();
+      packDeletedEntries = packStats.deletedEntries();
+      packDeletedBytes = packStats.deletedBytes();
+    }
+
     Duration elapsedTime = Duration.between(startTime, Instant.now());
 
     return new CollectionStats(
-        allEntries.size(),
-        allEntries.stream().mapToLong(Entry::size).sum(),
-        deletionStats.deletedEntries(),
-        deletionStats.deletedBytes(),
+        allEntries.size() + packTotalEntries,
+        totalLooseBytes,
+        deletionStats.deletedEntries() + packDeletedEntries,
+        deletionStats.deletedBytes() + packDeletedBytes,
         deletionStats.concurrentUpdate(),
         elapsedTime);
   }

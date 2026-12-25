@@ -64,7 +64,12 @@ public final class CombinedCacheClientFactory {
     }
     if (diskCachePath != null) {
       diskCacheClient =
-          createDiskCache(workingDirectory, diskCachePath, digestUtil, checkActionResultIntegrity);
+          createDiskCache(
+              workingDirectory,
+              diskCachePath,
+              digestUtil,
+              checkActionResultIntegrity,
+              options.getExperimentalDiskCachePackedAc());
     }
     if (httpCacheClient == null && diskCacheClient == null) {
       throw new IllegalArgumentException(
@@ -132,8 +137,23 @@ public final class CombinedCacheClientFactory {
       DigestUtil digestUtil,
       boolean checkActionResultIntegrity)
       throws IOException {
+    return createDiskCache(
+        workingDirectory,
+        diskCachePath,
+        digestUtil,
+        checkActionResultIntegrity,
+        /* packedActionCache= */ false);
+  }
+
+  public static DiskCacheClient createDiskCache(
+      Path workingDirectory,
+      PathFragment diskCachePath,
+      DigestUtil digestUtil,
+      boolean checkActionResultIntegrity,
+      boolean packedActionCache)
+      throws IOException {
     Path cacheDir = workingDirectory.getRelative(Preconditions.checkNotNull(diskCachePath));
-    return new DiskCacheClient(cacheDir, digestUtil, checkActionResultIntegrity);
+    return new DiskCacheClient(cacheDir, digestUtil, checkActionResultIntegrity, packedActionCache);
   }
 
   public static boolean isHttpCache(RemoteOptions options) {
