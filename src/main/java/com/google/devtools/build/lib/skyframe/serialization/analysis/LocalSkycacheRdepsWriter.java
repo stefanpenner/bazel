@@ -603,15 +603,23 @@ final class LocalSkycacheRdepsWriter {
     TreeMap<String, TreeSet<Integer>> extRepoFileOpTargets = new TreeMap<>();
     boolean hasFileOps = false;
     boolean fileOpsComplete = (fileOpNodes != null);
+    long tMaterializeEnd = tActionsEnd;
 
     if (fileOpNodes != null) {
+      // Materialize FileOpNode DAG in parallel across all CPU cores BEFORE traversing it
+      // (eliminates 3-6 s single-threaded computeNode bottleneck in both stage_skr1 and prime).
+      var unusedMatErrors = fileOpNodes.materializeNodeGraph(selectedKeys);
+      tMaterializeEnd = System.nanoTime();
+
       IdentityHashMap<FileOpNode, Integer> opToId = new IdentityHashMap<>(16384);
-      List<List<Integer>> opToParents = new ArrayList<>(16384);
-      List<List<Integer>> opToDirectTids = new ArrayList<>(16384);
+      List<List<Integer>> opToChildren = new ArrayList<>(16384);
+      List<Integer> opInDegList = new ArrayList<>(16384);
+      List<BitSet> opReachTids = new ArrayList<>(16384);
       TreeMap<String, List<Integer>> buildBzlLeafOps = new TreeMap<>();
       TreeMap<String, List<Integer>> listingLeafOps = new TreeMap<>();
       TreeMap<String, List<Integer>> extRepoLeafOps = new TreeMap<>();
       ArrayDeque<FileOpNode> stack = new ArrayDeque<>(4096);
+      int totalTargets = targets.size();
 
       for (Map.Entry<String, List<ConfiguredTargetKey>> e : mainTargets.entrySet()) {
         int tid = labelToTargetId.get(e.getKey());
@@ -623,12 +631,18 @@ final class LocalSkycacheRdepsWriter {
             continue;
           }
           hasFileOps = true;
-          int rootId = internFileOpNode(rootOp, opToId, opToParents, opToDirectTids, stack);
-          opToDirectTids.get(rootId).add(tid);
+          int rootId =
+              internFileOpNodeTopDown(rootOp, opToId, opToChildren, opInDegList, opReachTids, stack);
+          BitSet bs = opReachTids.get(rootId);
+          if (bs == null) {
+            bs = new BitSet(totalTargets);
+            opReachTids.set(rootId, bs);
+          }
+          bs.set(tid);
         }
       }
 
-      // Walk the FileOpNode DAG once iteratively to build reverse edges + leaf seeds.
+      // Walk the FileOpNode DAG once iteratively to build forward edges, in-degrees, & leaf seeds.
       while (!stack.isEmpty()) {
         FileOpNode popped = stack.pop();
         int curId = opToId.get(popped);
@@ -659,10 +673,14 @@ final class LocalSkycacheRdepsWriter {
           }
         } else if (cur instanceof AbstractNestedFileOpNodes nested) {
           int cnt = nested.analysisDependenciesCount();
+          List<Integer> children = opToChildren.get(curId);
           for (int i = 0; i < cnt; i++) {
             FileOpNode child = nested.getAnalysisDependency(i);
-            int childId = internFileOpNode(child, opToId, opToParents, opToDirectTids, stack);
-            opToParents.get(childId).add(curId);
+            int childId =
+                internFileOpNodeTopDown(
+                    child, opToId, opToChildren, opInDegList, opReachTids, stack);
+            children.add(childId);
+            opInDegList.set(childId, opInDegList.get(childId) + 1);
           }
         } else {
           // Unknown/remote FileOpNode (e.g. hybrid download+upload RemoteFileOpNode) -> incomplete!
@@ -670,16 +688,57 @@ final class LocalSkycacheRdepsWriter {
         }
       }
 
-      int totalOps = opToParents.size();
-      int[] visitedStamp = new int[totalOps];
-      int stamp = 0;
-      ArrayDeque<Integer> bfsQ = new ArrayDeque<>(1024);
+      // Single O(V + E) top-down BitSet propagation replaces ~1,500 separate full-DAG reverse BFS
+      // traversals. Internal nodes free their BitSet immediately after propagating to children.
+      int totalOps = opToChildren.size();
+      int[] opInDeg = new int[totalOps];
+      ArrayDeque<Integer> topoQ = new ArrayDeque<>(Math.min(totalOps, 4096));
+      for (int i = 0; i < totalOps; i++) {
+        int d = opInDegList.get(i);
+        opInDeg[i] = d;
+        if (d == 0) {
+          topoQ.add(i);
+        }
+      }
+      while (!topoQ.isEmpty()) {
+        int u = topoQ.poll();
+        BitSet uBits = opReachTids.get(u);
+        List<Integer> children = opToChildren.get(u);
+        if (!children.isEmpty()) {
+          if (uBits != null && !uBits.isEmpty()) {
+            for (int v : children) {
+              BitSet vBits = opReachTids.get(v);
+              if (vBits == null) {
+                opReachTids.set(v, (BitSet) uBits.clone());
+              } else {
+                vBits.or(uBits);
+              }
+              if (--opInDeg[v] == 0) {
+                topoQ.add(v);
+              }
+            }
+          } else {
+            for (int v : children) {
+              if (--opInDeg[v] == 0) {
+                topoQ.add(v);
+              }
+            }
+          }
+          // Internal node is never queried as a leaf; release its BitSet immediately.
+          opReachTids.set(u, null);
+        }
+      }
 
+      BitSet mergedHits = new BitSet(totalTargets);
       for (Map.Entry<String, List<Integer>> e : buildBzlLeafOps.entrySet()) {
-        stamp++;
-        TreeSet<Integer> hitTids =
-            reverseBfsFileOps(e.getValue(), opToParents, opToDirectTids, visitedStamp, stamp, bfsQ);
-        if (!hitTids.isEmpty()) {
+        mergedHits.clear();
+        for (int leafId : e.getValue()) {
+          BitSet b = opReachTids.get(leafId);
+          if (b != null) {
+            mergedHits.or(b);
+          }
+        }
+        if (!mergedHits.isEmpty()) {
           TreeSet<Integer> hitPkgs = fileDepPkgs.computeIfAbsent(e.getKey(), k -> new TreeSet<>());
           TreeSet<Integer> hitTgtSet =
               fileDepTargets.computeIfAbsent(e.getKey(), k -> new TreeSet<>());
@@ -696,7 +755,9 @@ final class LocalSkycacheRdepsWriter {
             }
           }
           if (!exactBuildPkg) {
-            for (int tid : hitTids) {
+            for (int tid = mergedHits.nextSetBit(0);
+                tid >= 0;
+                tid = mergedHits.nextSetBit(tid + 1)) {
               hitTgtSet.add(tid);
               if (!loadedPkgIds.contains(targets.get(tid).pkgId)) {
                 hitPkgs.add(targets.get(tid).pkgId);
@@ -707,10 +768,14 @@ final class LocalSkycacheRdepsWriter {
       }
 
       for (Map.Entry<String, List<Integer>> e : listingLeafOps.entrySet()) {
-        stamp++;
-        TreeSet<Integer> hitTids =
-            reverseBfsFileOps(e.getValue(), opToParents, opToDirectTids, visitedStamp, stamp, bfsQ);
-        if (!hitTids.isEmpty()) {
+        mergedHits.clear();
+        for (int leafId : e.getValue()) {
+          BitSet b = opReachTids.get(leafId);
+          if (b != null) {
+            mergedHits.or(b);
+          }
+        }
+        if (!mergedHits.isEmpty()) {
           TreeSet<Integer> hitPkgs =
               listingDirPkgs.computeIfAbsent(e.getKey(), k -> new TreeSet<>());
           TreeSet<Integer> hitTgtSet =
@@ -724,17 +789,31 @@ final class LocalSkycacheRdepsWriter {
             hitPkgs.add(ownerPid);
           }
           if (ownerPid < 0 || !loadedPkgIds.contains(ownerPid)) {
-            hitTgtSet.addAll(hitTids);
+            for (int tid = mergedHits.nextSetBit(0);
+                tid >= 0;
+                tid = mergedHits.nextSetBit(tid + 1)) {
+              hitTgtSet.add(tid);
+            }
           }
         }
       }
 
       for (Map.Entry<String, List<Integer>> e : extRepoLeafOps.entrySet()) {
-        stamp++;
-        TreeSet<Integer> hitTids =
-            reverseBfsFileOps(e.getValue(), opToParents, opToDirectTids, visitedStamp, stamp, bfsQ);
-        if (!hitTids.isEmpty()) {
-          extRepoFileOpTargets.computeIfAbsent(e.getKey(), k -> new TreeSet<>()).addAll(hitTids);
+        mergedHits.clear();
+        for (int leafId : e.getValue()) {
+          BitSet b = opReachTids.get(leafId);
+          if (b != null) {
+            mergedHits.or(b);
+          }
+        }
+        if (!mergedHits.isEmpty()) {
+          TreeSet<Integer> tgtSet =
+              extRepoFileOpTargets.computeIfAbsent(e.getKey(), k -> new TreeSet<>());
+          for (int tid = mergedHits.nextSetBit(0);
+              tid >= 0;
+              tid = mergedHits.nextSetBit(tid + 1)) {
+            tgtSet.add(tid);
+          }
         }
       }
     }
@@ -848,11 +927,12 @@ final class LocalSkycacheRdepsWriter {
             includeRootTargets);
     long tEnd = System.nanoTime();
     logger.atInfo().log(
-        "SKR1 phases: collect=%dms actions=%dms fileOps=%dms incRoots=%dms encodeTgr1=%dms"
-            + " (targets=%d actions=%d arts=%d depsets=%d bytes=%d)",
+        "SKR1 phases: collect=%dms actions=%dms materialize=%dms fileOpsDag=%dms incRoots=%dms"
+            + " encodeTgr1=%dms (targets=%d actions=%d arts=%d depsets=%d bytes=%d)",
         (tCollectEnd - t0) / 1_000_000L,
         (tActionsEnd - tCollectEnd) / 1_000_000L,
-        (tFileOpsEnd - tActionsEnd) / 1_000_000L,
+        (tMaterializeEnd - tActionsEnd) / 1_000_000L,
+        (tFileOpsEnd - tMaterializeEnd) / 1_000_000L,
         (tIncEnd - tFileOpsEnd) / 1_000_000L,
         (tEnd - tIncEnd) / 1_000_000L,
         targets.size(),
@@ -1146,20 +1226,22 @@ final class LocalSkycacheRdepsWriter {
     return null;
   }
 
-  private static int internFileOpNode(
+  private static int internFileOpNodeTopDown(
       FileOpNode node,
       IdentityHashMap<FileOpNode, Integer> opToId,
-      List<List<Integer>> opToParents,
-      List<List<Integer>> opToDirectTids,
+      List<List<Integer>> opToChildren,
+      List<Integer> opInDegList,
+      List<BitSet> opReachTids,
       ArrayDeque<FileOpNode> stack) {
     Integer existing = opToId.get(node);
     if (existing != null) {
       return existing;
     }
-    int id = opToParents.size();
+    int id = opToChildren.size();
     opToId.put(node, id);
-    opToParents.add(new ArrayList<>(2));
-    opToDirectTids.add(new ArrayList<>(0));
+    opToChildren.add(new ArrayList<>(2));
+    opInDegList.add(0);
+    opReachTids.add(null);
     stack.push(node);
     return id;
   }
@@ -1891,12 +1973,8 @@ final class LocalSkycacheRdepsWriter {
                   return ret.stream().mapToInt(Integer::intValue).toArray();
                 });
 
-    List<TreeSet<Integer>> targetRdepsSets = new ArrayList<>(numNew);
-    List<TreeSet<Integer>> prunedRdepsSets = new ArrayList<>(numNew);
-    for (int i = 0; i < numNew; i++) {
-      targetRdepsSets.add(new TreeSet<>());
-      prunedRdepsSets.add(new TreeSet<>());
-    }
+    BitSet[] targetRdepsBits = new BitSet[numNew];
+    BitSet[] prunedRdepsBits = new BitSet[numNew];
     for (int oldU = 0; oldU < numOld; oldU++) {
       int newU = oldToNew[oldU];
       if (newU < 0) {
@@ -1905,14 +1983,21 @@ final class LocalSkycacheRdepsWriter {
       BitSet oar = oldActiveRdeps[oldU];
       if (oar != null) {
         for (int oldV = oar.nextSetBit(0); oldV >= 0; oldV = oar.nextSetBit(oldV + 1)) {
-          for (int r : contractActive.apply(oldV)) {
-            if (r != newU) {
-              targetRdepsSets.get(newU).add(r);
+          int directNew = oldV < numOld ? oldToNew[oldV] : -1;
+          if (directNew >= 0) {
+            if (directNew != newU) {
+              getOrCreateBitSet(targetRdepsBits, newU, numNew).set(directNew);
             }
-          }
-          for (int r : contractPruned.apply(oldV)) {
-            if (r != newU) {
-              prunedRdepsSets.get(newU).add(r);
+          } else {
+            for (int r : contractActive.apply(oldV)) {
+              if (r != newU) {
+                getOrCreateBitSet(targetRdepsBits, newU, numNew).set(r);
+              }
+            }
+            for (int r : contractPruned.apply(oldV)) {
+              if (r != newU) {
+                getOrCreateBitSet(prunedRdepsBits, newU, numNew).set(r);
+              }
             }
           }
         }
@@ -1920,14 +2005,21 @@ final class LocalSkycacheRdepsWriter {
       BitSet opr = oldPrunedRdeps[oldU];
       if (opr != null) {
         for (int oldV = opr.nextSetBit(0); oldV >= 0; oldV = opr.nextSetBit(oldV + 1)) {
-          for (int r : contractActive.apply(oldV)) {
-            if (r != newU) {
-              prunedRdepsSets.get(newU).add(r);
+          int directNew = oldV < numOld ? oldToNew[oldV] : -1;
+          if (directNew >= 0) {
+            if (directNew != newU) {
+              getOrCreateBitSet(prunedRdepsBits, newU, numNew).set(directNew);
             }
-          }
-          for (int r : contractPruned.apply(oldV)) {
-            if (r != newU) {
-              prunedRdepsSets.get(newU).add(r);
+          } else {
+            for (int r : contractActive.apply(oldV)) {
+              if (r != newU) {
+                getOrCreateBitSet(prunedRdepsBits, newU, numNew).set(r);
+              }
+            }
+            for (int r : contractPruned.apply(oldV)) {
+              if (r != newU) {
+                getOrCreateBitSet(prunedRdepsBits, newU, numNew).set(r);
+              }
             }
           }
         }
@@ -1936,35 +2028,80 @@ final class LocalSkycacheRdepsWriter {
     List<List<Integer>> targetRdepsAdj = new ArrayList<>(numNew);
     List<List<Integer>> prunedRdepsAdj = new ArrayList<>(numNew);
     for (int i = 0; i < numNew; i++) {
-      TreeSet<Integer> a = targetRdepsSets.get(i);
-      TreeSet<Integer> p = prunedRdepsSets.get(i);
-      p.removeAll(a);
-      targetRdepsAdj.add(new ArrayList<>(a));
-      prunedRdepsAdj.add(new ArrayList<>(p));
+      BitSet a = targetRdepsBits[i];
+      BitSet p = prunedRdepsBits[i];
+      if (p != null && a != null) {
+        p.andNot(a);
+      }
+      targetRdepsAdj.add(bitSetToSortedList(a));
+      prunedRdepsAdj.add(bitSetToSortedList(p));
     }
 
-    // 7. Contract leaf seed maps with UTF8_ORDER.
-    TreeMap<String, TreeSet<Integer>> filesMap = new TreeMap<>(UTF8_ORDER);
-    TreeMap<String, TreeSet<Integer>> prunedFilesMap = new TreeMap<>(UTF8_ORDER);
+    // 7. Contract leaf seed maps with UTF8_ORDER using BitSet fast-path (avoids 20k TreeSets).
+    TreeMap<String, BitSet> filesMap = new TreeMap<>(UTF8_ORDER);
+    TreeMap<String, BitSet> prunedFilesMap = new TreeMap<>(UTF8_ORDER);
     for (Map.Entry<String, BitSet> e : rawFileActive.entrySet()) {
       BitSet bs = e.getValue();
+      BitSet activeOut = null;
+      BitSet prunedOut = null;
       for (int ot = bs.nextSetBit(0); ot >= 0; ot = bs.nextSetBit(ot + 1)) {
-        for (int r : contractActive.apply(ot)) {
-          filesMap.computeIfAbsent(e.getKey(), k -> new TreeSet<>()).add(r);
-        }
-        for (int r : contractPruned.apply(ot)) {
-          prunedFilesMap.computeIfAbsent(e.getKey(), k -> new TreeSet<>()).add(r);
+        int directNew = ot < numOld ? oldToNew[ot] : -1;
+        if (directNew >= 0) {
+          if (activeOut == null) {
+            activeOut = filesMap.computeIfAbsent(e.getKey(), k -> new BitSet(numNew));
+          }
+          activeOut.set(directNew);
+        } else {
+          int[] ca = contractActive.apply(ot);
+          if (ca.length > 0) {
+            if (activeOut == null) {
+              activeOut = filesMap.computeIfAbsent(e.getKey(), k -> new BitSet(numNew));
+            }
+            for (int r : ca) {
+              activeOut.set(r);
+            }
+          }
+          int[] cp = contractPruned.apply(ot);
+          if (cp.length > 0) {
+            if (prunedOut == null) {
+              prunedOut = prunedFilesMap.computeIfAbsent(e.getKey(), k -> new BitSet(numNew));
+            }
+            for (int r : cp) {
+              prunedOut.set(r);
+            }
+          }
         }
       }
     }
     for (Map.Entry<String, BitSet> e : rawFilePruned.entrySet()) {
       BitSet bs = e.getValue();
+      BitSet prunedOut = null;
       for (int ot = bs.nextSetBit(0); ot >= 0; ot = bs.nextSetBit(ot + 1)) {
-        for (int r : contractActive.apply(ot)) {
-          prunedFilesMap.computeIfAbsent(e.getKey(), k -> new TreeSet<>()).add(r);
-        }
-        for (int r : contractPruned.apply(ot)) {
-          prunedFilesMap.computeIfAbsent(e.getKey(), k -> new TreeSet<>()).add(r);
+        int directNew = ot < numOld ? oldToNew[ot] : -1;
+        if (directNew >= 0) {
+          if (prunedOut == null) {
+            prunedOut = prunedFilesMap.computeIfAbsent(e.getKey(), k -> new BitSet(numNew));
+          }
+          prunedOut.set(directNew);
+        } else {
+          int[] ca = contractActive.apply(ot);
+          if (ca.length > 0) {
+            if (prunedOut == null) {
+              prunedOut = prunedFilesMap.computeIfAbsent(e.getKey(), k -> new BitSet(numNew));
+            }
+            for (int r : ca) {
+              prunedOut.set(r);
+            }
+          }
+          int[] cp = contractPruned.apply(ot);
+          if (cp.length > 0) {
+            if (prunedOut == null) {
+              prunedOut = prunedFilesMap.computeIfAbsent(e.getKey(), k -> new BitSet(numNew));
+            }
+            for (int r : cp) {
+              prunedOut.set(r);
+            }
+          }
         }
       }
     }
@@ -1972,9 +2109,9 @@ final class LocalSkycacheRdepsWriter {
         .entrySet()
         .removeIf(
             e -> {
-              TreeSet<Integer> active = filesMap.get(e.getKey());
+              BitSet active = filesMap.get(e.getKey());
               if (active != null) {
-                e.getValue().removeAll(active);
+                e.getValue().andNot(active);
               }
               return e.getValue().isEmpty();
             });
@@ -2137,19 +2274,19 @@ final class LocalSkycacheRdepsWriter {
     }
 
     int[] fileSids = new int[filesMap.size()];
-    List<List<Integer>> fileAdj = new ArrayList<>(filesMap.size());
+    List<BitSet> fileAdjBits = new ArrayList<>(filesMap.size());
     int idx = 0;
-    for (Map.Entry<String, TreeSet<Integer>> e : filesMap.entrySet()) {
+    for (Map.Entry<String, BitSet> e : filesMap.entrySet()) {
       fileSids[idx++] = internStr(strings, strMap, e.getKey());
-      fileAdj.add(new ArrayList<>(e.getValue()));
+      fileAdjBits.add(e.getValue());
     }
 
     int[] pFileSids = new int[prunedFilesMap.size()];
-    List<List<Integer>> pFileAdj = new ArrayList<>(prunedFilesMap.size());
+    List<BitSet> pFileAdjBits = new ArrayList<>(prunedFilesMap.size());
     idx = 0;
-    for (Map.Entry<String, TreeSet<Integer>> e : prunedFilesMap.entrySet()) {
+    for (Map.Entry<String, BitSet> e : prunedFilesMap.entrySet()) {
       pFileSids[idx++] = internStr(strings, strMap, e.getKey());
-      pFileAdj.add(new ArrayList<>(e.getValue()));
+      pFileAdjBits.add(e.getValue());
     }
 
     int[] fdSids = new int[fdPkgsNew.size()];
@@ -2209,10 +2346,10 @@ final class LocalSkycacheRdepsWriter {
     writeCsr(payload, prunedRdepsAdj);
 
     writeU32Array(payload, fileSids);
-    writeCsr(payload, fileAdj);
+    writeCsrBitSets(payload, fileAdjBits);
 
     writeU32Array(payload, pFileSids);
-    writeCsr(payload, pFileAdj);
+    writeCsrBitSets(payload, pFileAdjBits);
 
     writeU32Array(payload, fdSids);
     writeCsr(payload, fdPkgAdj);
@@ -2287,6 +2424,34 @@ final class LocalSkycacheRdepsWriter {
     writeU32(out, arr.length);
     for (int v : arr) {
       writeU32(out, v);
+    }
+  }
+
+  private static List<Integer> bitSetToSortedList(@Nullable BitSet bs) {
+    if (bs == null || bs.isEmpty()) {
+      return Collections.emptyList();
+    }
+    List<Integer> out = new ArrayList<>(bs.cardinality());
+    for (int i = bs.nextSetBit(0); i >= 0; i = bs.nextSetBit(i + 1)) {
+      out.add(i);
+    }
+    return out;
+  }
+
+  private static void writeCsrBitSets(ByteArrayOutputStream out, List<BitSet> adj) {
+    int n = adj.size();
+    int total = 0;
+    writeU32(out, n + 1);
+    for (BitSet row : adj) {
+      writeU32(out, total);
+      total += row.cardinality();
+    }
+    writeU32(out, total);
+    writeU32(out, total);
+    for (BitSet row : adj) {
+      for (int v = row.nextSetBit(0); v >= 0; v = row.nextSetBit(v + 1)) {
+        writeU32(out, v);
+      }
     }
   }
 

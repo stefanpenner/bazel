@@ -51,10 +51,12 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -63,6 +65,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -3051,10 +3057,52 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     }
   }
 
+  private static final int COMPACTION_ZSTD_THREADS =
+      Math.max(2, Math.min(8, Runtime.getRuntime().availableProcessors() / 2));
+  private static final int COMPACTION_MAX_INFLIGHT_BLOCKS = COMPACTION_ZSTD_THREADS * 2;
+  private static final ExecutorService COMPACTION_ZSTD_EXECUTOR =
+      Executors.newFixedThreadPool(
+          COMPACTION_ZSTD_THREADS,
+          r -> {
+            Thread t = new Thread(r, "sky5-compact-zstd");
+            t.setDaemon(true);
+            return t;
+          });
+
+  private record CompressedBlock(byte[] data, int storedLen, int rawLen, int rawCrc, int flags) {}
+
+  private static CompressedBlock compressBlockPayload(byte[] src, int rawLen) {
+    int rawCrc = computeCrc32(src, 0, rawLen);
+    int flags = BLOCK_FLAG_RAW;
+    byte[] toWrite = src;
+    int storedLen = rawLen;
+    if (rawLen >= 64) {
+      try {
+        long maxDstLong = Zstd.compressBound(rawLen);
+        if (maxDstLong <= MAX_BLOCK_RAW_BYTES) {
+          byte[] compressed = new byte[(int) maxDstLong];
+          long compRes =
+              Zstd.compressByteArray(
+                  compressed, 0, compressed.length, src, 0, rawLen, ZSTD_COMPRESSION_LEVEL);
+          if (!Zstd.isError(compRes) && compRes > 0 && compRes < (long) rawLen * 9 / 10) {
+            flags = BLOCK_FLAG_ZSTD;
+            toWrite = compressed;
+            storedLen = (int) compRes;
+          }
+        }
+      } catch (ZstdException ignored) {
+        // Fall back cleanly to uncompressed raw block.
+      }
+    }
+    return new CompressedBlock(toWrite, storedLen, rawLen, rawCrc, flags);
+  }
+
   /**
    * True O(1)-heap streaming {@code SKY5} writer used by K-way compaction. Spools 24-byte block
    * descriptors and already-sorted 32-byte index entries directly to temporary files in {@code
    * tmpDir} and streams the assembled metadata + incremental CRC32 into the final packfile.
+   * Compresses blocks in parallel through a bounded FIFO queue (<=1 MiB in-flight) to keep exact
+   * deterministic block order while saturating multi-core CPUs.
    */
   private static final class StreamingCompactionWriter implements Closeable {
     private final Path dir;
@@ -3070,7 +3118,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     private FileChannel blkCh;
     private FileChannel idxCh;
 
-    private final byte[] rawBlockBuf = new byte[BLOCK_TARGET_BYTES];
+    private byte[] rawBlockBuf = new byte[BLOCK_TARGET_BYTES];
     private int rawBlockLen = 0;
     private long packFileSize = 0;
     private int blockCount = 0;
@@ -3078,6 +3126,8 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     private final int[] prefixCounts = new int[PREFIX_DIR_ENTRIES];
     private final ByteBuffer blkBuf = ByteBuffer.allocate(BLOCK_ENTRY_BYTES).order(ByteOrder.BIG_ENDIAN);
     private final ByteBuffer idxBuf = ByteBuffer.allocate(INDEX_ENTRY_BYTES).order(ByteOrder.BIG_ENDIAN);
+    private final Deque<Future<CompressedBlock>> pendingBlocks =
+        new ArrayDeque<>(COMPACTION_MAX_INFLIGHT_BLOCKS + 1);
 
     StreamingCompactionWriter(
         Path dir,
@@ -3191,55 +3241,80 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       if (rawBlockLen == 0) {
         return;
       }
-      writeBlock(rawBlockBuf, rawBlockLen);
+      byte[] owned = rawBlockBuf;
+      int len = rawBlockLen;
+      rawBlockBuf = new byte[BLOCK_TARGET_BYTES];
       rawBlockLen = 0;
+      enqueueBlockCompression(owned, len);
     }
 
     private void writeBlock(byte[] src, int rawLen) throws IOException {
+      byte[] owned = Arrays.copyOf(src, rawLen);
+      enqueueBlockCompression(owned, rawLen);
+    }
+
+    private void enqueueBlockCompression(byte[] ownedSrc, int rawLen) throws IOException {
       if (blockCount >= MAX_BLOCK_COUNT) {
         throw new PackLimitExceededException(
             "Compacted SKY5 block count exceeds limit: " + MAX_BLOCK_COUNT);
       }
-      int rawCrc = computeCrc32(src, 0, rawLen);
-      long fileOffset = packFileSize;
-      int flags = BLOCK_FLAG_RAW;
-      byte[] toWrite = src;
-      int storedLen = rawLen;
-
-      if (rawLen >= 64) {
-        try {
-          long maxDstLong = Zstd.compressBound(rawLen);
-          if (maxDstLong <= MAX_BLOCK_RAW_BYTES) {
-            byte[] compressed = new byte[(int) maxDstLong];
-            long compRes =
-                Zstd.compressByteArray(
-                    compressed, 0, compressed.length, src, 0, rawLen, ZSTD_COMPRESSION_LEVEL);
-            if (!Zstd.isError(compRes) && compRes > 0 && compRes < (long) rawLen * 9 / 10) {
-              flags = BLOCK_FLAG_ZSTD;
-              toWrite = compressed;
-              storedLen = (int) compRes;
-            }
-          }
-        } catch (ZstdException ignored) {
-          // Fall back cleanly to uncompressed raw block.
-        }
+      blockCount++;
+      if (rawLen < 64) {
+        drainCompletedBlocks(/* drainAll= */ true);
+        writeCompressedBlock(compressBlockPayload(ownedSrc, rawLen));
+        return;
       }
+      pendingBlocks.addLast(
+          COMPACTION_ZSTD_EXECUTOR.submit(() -> compressBlockPayload(ownedSrc, rawLen)));
+      if (pendingBlocks.size() >= COMPACTION_MAX_INFLIGHT_BLOCKS) {
+        drainOnePendingBlock();
+      }
+    }
 
-      SegmentNamespace.writeFully(packCh, ByteBuffer.wrap(toWrite, 0, storedLen), fileOffset);
-      packFileSize += storedLen;
+    private void drainOnePendingBlock() throws IOException {
+      Future<CompressedBlock> fut = pendingBlocks.pollFirst();
+      if (fut == null) {
+        return;
+      }
+      CompressedBlock cb;
+      try {
+        cb = fut.get();
+      } catch (InterruptedException ie) {
+        Thread.currentThread().interrupt();
+        throw new IOException("Interrupted during parallel SKY5 block compression", ie);
+      } catch (ExecutionException ee) {
+        Throwable cause = ee.getCause();
+        if (cause instanceof IOException ioe) {
+          throw ioe;
+        }
+        throw new IOException("Parallel SKY5 block compression failed", cause);
+      }
+      writeCompressedBlock(cb);
+    }
+
+    private void drainCompletedBlocks(boolean drainAll) throws IOException {
+      while (!pendingBlocks.isEmpty() && (drainAll || pendingBlocks.peekFirst().isDone())) {
+        drainOnePendingBlock();
+      }
+    }
+
+    private void writeCompressedBlock(CompressedBlock cb) throws IOException {
+      long fileOffset = packFileSize;
+      SegmentNamespace.writeFully(packCh, ByteBuffer.wrap(cb.data(), 0, cb.storedLen()), fileOffset);
+      packFileSize += cb.storedLen();
       blkBuf.clear();
       blkBuf.putLong(fileOffset);
-      blkBuf.putInt(storedLen);
-      blkBuf.putInt(rawLen);
-      blkBuf.putInt(rawCrc);
-      blkBuf.putInt(flags);
+      blkBuf.putInt(cb.storedLen());
+      blkBuf.putInt(cb.rawLen());
+      blkBuf.putInt(cb.rawCrc());
+      blkBuf.putInt(cb.flags());
       blkBuf.flip();
       writeFullyAppend(blkCh, blkBuf);
-      blockCount++;
     }
 
     MappedSegment finishAndPublish() throws IOException {
       flushCurrentRawBlock();
+      drainCompletedBlocks(/* drainAll= */ true);
       for (int i = 1; i < PREFIX_DIR_ENTRIES; i++) {
         prefixCounts[i] += prefixCounts[i - 1];
       }
@@ -3365,6 +3440,9 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
 
     @Override
     public void close() {
+      while (!pendingBlocks.isEmpty()) {
+        pendingBlocks.pollFirst().cancel(/* mayInterruptIfRunning= */ true);
+      }
       if (packCh != null) {
         try {
           packCh.close();
@@ -4189,6 +4267,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     private static final long PARTIAL_COMPACT_MIN_KEEP_BYTES = 64L * 1024L * 1024L;
     private static final int PARTIAL_COMPACT_MIN_LIVE_PCT = 85;
     private static final int PARTIAL_COMPACT_MAX_SURVIVING_SEGS = 6;
+    private static final int PARTIAL_COMPACT_MAX_LARGE_SEGS = 4;
 
     /**
      * K-way merges segments into sorted, zstd-compressed {@code SKY5} packfiles using O(K) RAM via
@@ -4272,7 +4351,28 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
               keptUntouched.clear();
             }
           } else {
-            toRewrite.addAll(retained);
+            // Non-GC count compaction: keep large (>= 64 MiB) base packs untouched unless there
+            // are >= 4 large packs, merging only small (< 64 MiB) delta segments together.
+            List<MappedSegment> largeSegs = new ArrayList<>();
+            List<MappedSegment> smallSegs = new ArrayList<>();
+            for (MappedSegment seg : retained) {
+              if (seg.fileSize >= PARTIAL_COMPACT_MIN_KEEP_BYTES) {
+                largeSegs.add(seg);
+              } else {
+                smallSegs.add(seg);
+              }
+            }
+            if (!largeSegs.isEmpty() && largeSegs.size() < PARTIAL_COMPACT_MAX_LARGE_SEGS) {
+              if (smallSegs.size() >= 2) {
+                keptUntouched.addAll(largeSegs);
+                toRewrite.addAll(smallSegs);
+              } else {
+                // Nothing to merge without rewriting large base packs.
+                return NamespaceCompactionResult.NOOP;
+              }
+            } else {
+              toRewrite.addAll(retained);
+            }
           }
 
           if (deadZeroCopy.isEmpty() && toRewrite.isEmpty()) {
