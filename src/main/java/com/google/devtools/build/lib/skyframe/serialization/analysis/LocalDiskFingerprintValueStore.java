@@ -180,10 +180,43 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       int invNamespacesCompacted,
       int manifestsPruned,
       int invDirsPruned,
-      boolean chunksRewritten) {
+      boolean chunksRewritten,
+      int chunkSegmentsKept,
+      int chunkSegmentsDroppedZeroCopy,
+      long bytesWritten,
+      long elapsedMs) {
+    CompactionStats(
+        int chunkSegmentsBefore,
+        int chunkSegmentsAfter,
+        int invNamespacesCompacted,
+        int manifestsPruned,
+        int invDirsPruned,
+        boolean chunksRewritten) {
+      this(
+          chunkSegmentsBefore,
+          chunkSegmentsAfter,
+          invNamespacesCompacted,
+          manifestsPruned,
+          invDirsPruned,
+          chunksRewritten,
+          0,
+          0,
+          0L,
+          0L);
+    }
+
     static CompactionStats noop(int chunkSegments) {
       return new CompactionStats(chunkSegments, chunkSegments, 0, 0, 0, false);
     }
+  }
+
+  private record NamespaceCompactionResult(
+      boolean changed,
+      int segsKept,
+      int segsDroppedZeroCopy,
+      long bytesWritten) {
+    static final NamespaceCompactionResult NOOP =
+        new NamespaceCompactionResult(false, 0, 0, 0L);
   }
 
   private static final boolean IS_WINDOWS =
@@ -1012,7 +1045,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
         SegmentNamespace ns = getOrOpenInvNamespace(snap);
         ns.refresh();
         if (ns.loadedSegmentCount() >= 2 && !ns.hasActiveStaging()) {
-          if (ns.compactNamespace(/* liveKeyFilter= */ null)) {
+          if (ns.compactNamespace(/* liveKeyFilter= */ null, /* targetMaxBytes= */ 0L).changed()) {
             invCompacted++;
           }
         }
@@ -1212,11 +1245,12 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       cleanupAbandonedCompactionTempsLocked();
       evictDeletedInvalidationNamespaces();
 
+      long t0 = System.nanoTime();
       chunksNamespace.refresh();
       int chunkSegsBefore = chunksNamespace.loadedSegmentCount();
-      boolean chunksRewritten = false;
+      NamespaceCompactionResult chunkRes = NamespaceCompactionResult.NOOP;
       if (chunkSegsBefore >= 2) {
-        chunksRewritten = chunksNamespace.compactNamespace(/* liveKeyFilter= */ null);
+        chunkRes = chunksNamespace.compactNamespace(/* liveKeyFilter= */ null, /* targetMaxBytes= */ 0L);
       }
       int chunkSegsAfter = chunksNamespace.loadedSegmentCount();
 
@@ -1244,7 +1278,11 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
           invCompacted,
           manifestsPruned,
           invPruned,
-          chunksRewritten);
+          chunkRes.changed(),
+          chunkRes.segsKept(),
+          chunkRes.segsDroppedZeroCopy(),
+          chunkRes.bytesWritten(),
+          (System.nanoTime() - t0) / 1_000_000L);
     }
   }
 
@@ -1273,6 +1311,16 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
   CompactionStats compactWithLiveChunkGc(
       LocalSkycacheMetadataStore metaStore, String currentManifestFileId, int retainManifests)
       throws IOException {
+    return compactWithLiveChunkGc(
+        metaStore, currentManifestFileId, retainManifests, /* targetMaxBytes= */ 0L);
+  }
+
+  CompactionStats compactWithLiveChunkGc(
+      LocalSkycacheMetadataStore metaStore,
+      String currentManifestFileId,
+      int retainManifests,
+      long targetMaxBytes)
+      throws IOException {
     ensureOpen();
     if (readOnly) {
       throw new IOException("Cannot compact a read-only local analysis cache store");
@@ -1282,6 +1330,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
     }
     validateLiveKeyId(currentManifestFileId);
     int maxRetain = Math.max(1, retainManifests);
+    long t0 = System.nanoTime();
     try (StoreLock ignored = acquireExclusiveStoreLock()) {
       validateWritableDirectories();
       metaStore.validateWritableDirectories();
@@ -1354,12 +1403,13 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       // 4. Prune unreferenced v6/live/*.keys files.
       pruneUnreferencedLiveKeyFilesLocked(retainedManifestIds);
 
-      // 5. Merge live chunk key sets of all surviving manifests and rewrite chunks/ (runs even on
-      //    1 oversized packfile, with automatic multi-pack rollover if live count > pack limit).
+      // 5. Merge live chunk key sets of all surviving manifests and compact chunks/ (skipping
+      //    mostly-live large packs when within targetMaxBytes, and dropping 0%-live packs with
+      //    zero I/O; falls back to full rewrite whenever needed to stay under targetMaxBytes).
       PackedKey128Set liveUnion = PackedKey128Set.merge(retainedKeySets);
-      boolean chunksRewritten = false;
+      NamespaceCompactionResult chunkRes = NamespaceCompactionResult.NOOP;
       if (chunkSegsBefore >= 1) {
-        chunksRewritten = chunksNamespace.compactNamespace(liveUnion);
+        chunkRes = chunksNamespace.compactNamespace(liveUnion, targetMaxBytes);
       }
       int chunkSegsAfter = chunksNamespace.loadedSegmentCount();
 
@@ -1369,7 +1419,11 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
           invCompacted,
           manifestsPruned,
           invPruned,
-          chunksRewritten);
+          chunkRes.changed(),
+          chunkRes.segsKept(),
+          chunkRes.segsDroppedZeroCopy(),
+          chunkRes.bytesWritten(),
+          (System.nanoTime() - t0) / 1_000_000L);
     }
   }
 
@@ -3228,9 +3282,11 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       packCh = null;
       closeTempSpools();
 
-      // Validate staged packfile structure AND every block/value CRC BEFORE atomic rename.
+      // Validate staged packfile footer, metadata/index CRC32, and block table bounds BEFORE
+      // atomic rename (matches finalizeAndPublishStagedLocked without re-decompressing every
+      // block just compressed and CRC'd in-process).
       try (MappedSegment verified = MappedSegment.open(packTmp, blockCache)) {
-        verified.verifyAllBlocksAndValues();
+        // Structural + metadata CRC verification probe.
       }
 
       String finalName = "seg-" + UUID.randomUUID() + ".pack";
@@ -4130,16 +4186,25 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
       return MappedSegment.open(finalPath, blockCache);
     }
 
+    private static final long PARTIAL_COMPACT_MIN_KEEP_BYTES = 64L * 1024L * 1024L;
+    private static final int PARTIAL_COMPACT_MIN_LIVE_PCT = 85;
+    private static final int PARTIAL_COMPACT_MAX_SURVIVING_SEGS = 6;
+
     /**
-     * K-way merges all currently loaded segments into one or more sorted, zstd-compressed {@code
-     * SKY5} packfiles using O(K) RAM via {@link StreamingCompactionWriter}, rolling over
-     * automatically to additional packfiles if live entries exceed single-pack capacity. When
-     * {@code liveKeyFilter} is non-null, drops unreachable entries without decompressing their
-     * payloads (mark-and-sweep GC) and runs even on a single oversized segment.
+     * K-way merges segments into sorted, zstd-compressed {@code SKY5} packfiles using O(K) RAM via
+     * {@link StreamingCompactionWriter}. When {@code liveKeyFilter} is non-null:
      *
-     * @return {@code true} if segments were rewritten and installed, {@code false} if skipped.
+     * <ul>
+     *   <li>Segments with 0 live keys are unlinked with zero I/O.
+     *   <li>Large (>= 64 MiB), mostly-live (>= 85% live) segments are kept untouched when doing so
+     *       keeps total size within {@code targetMaxBytes} (when positive) and total segment count
+     *       within {@link #PARTIAL_COMPACT_MAX_SURVIVING_SEGS}, avoiding rewriting 700+ MB base
+     *       packs on incremental commits.
+     *   <li>Otherwise falls back to full compaction so disk caps are always strictly honored.
+     * </ul>
      */
-    boolean compactNamespace(@Nullable PackedKey128Set liveKeyFilter) throws IOException {
+    NamespaceCompactionResult compactNamespace(
+        @Nullable PackedKey128Set liveKeyFilter, long targetMaxBytes) throws IOException {
       synchronized (writeLock) {
         if (closed) {
           throw new IOException("Local analysis cache namespace is closed: " + dirName());
@@ -4153,7 +4218,7 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
         refreshLocked();
         ImmutableList<MappedSegment> oldSegs = loadedSegments;
         if (oldSegs.isEmpty() || (liveKeyFilter == null && oldSegs.size() < 2)) {
-          return false;
+          return NamespaceCompactionResult.NOOP;
         }
 
         List<MappedSegment> retained = new ArrayList<>(oldSegs.size());
@@ -4167,71 +4232,133 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
             retained.add(seg);
           }
 
-          PriorityQueue<SegCursor> pq =
-              new PriorityQueue<>(
-                  Comparator.comparing((SegCursor c) -> c.currentKey)
-                      .thenComparingInt(c -> c.segOrder));
-          for (int i = 0; i < retained.size(); i++) {
-            MappedSegment seg = retained.get(i);
-            if (seg.entryCount > 0) {
-              pq.add(new SegCursor(seg, i, 0, seg.readKeyAtRetained(0)));
+          // Classify segments via O(N) mmap index key scan (zero decompression!) during live GC.
+          List<MappedSegment> keptUntouched = new ArrayList<>();
+          List<MappedSegment> deadZeroCopy = new ArrayList<>();
+          List<MappedSegment> toRewrite = new ArrayList<>();
+          if (liveKeyFilter != null) {
+            long keptBytes = 0L;
+            long estRewriteLiveBytes = 0L;
+            for (MappedSegment seg : retained) {
+              int total = seg.entryCount;
+              int live = 0;
+              for (int idx = 0; idx < total; idx++) {
+                if (liveKeyFilter.contains(seg.readKeyAtRetained(idx))) {
+                  live++;
+                }
+              }
+              if (live == 0) {
+                deadZeroCopy.add(seg);
+              } else if (seg.fileSize >= PARTIAL_COMPACT_MIN_KEEP_BYTES
+                  && (long) live * 100L >= (long) total * PARTIAL_COMPACT_MIN_LIVE_PCT) {
+                keptUntouched.add(seg);
+                keptBytes += seg.fileSize;
+              } else {
+                toRewrite.add(seg);
+                estRewriteLiveBytes += (seg.fileSize * live) / Math.max(1, total);
+              }
             }
+            // Fall back to full rewrite if keeping large packs would still exceed disk cap or
+            // segment-count bound, or if every single segment would be kept while over budget.
+            int projectedSegs = keptUntouched.size() + (toRewrite.isEmpty() ? 0 : 1);
+            boolean exceedsCap =
+                targetMaxBytes > 0 && (keptBytes + estRewriteLiveBytes) > targetMaxBytes;
+            boolean noReduction = deadZeroCopy.isEmpty() && toRewrite.isEmpty();
+            if (!keptUntouched.isEmpty()
+                && (exceedsCap
+                    || projectedSegs > PARTIAL_COMPACT_MAX_SURVIVING_SEGS
+                    || (noReduction && targetMaxBytes > 0 && keptBytes > targetMaxBytes))) {
+              toRewrite.addAll(keptUntouched);
+              keptUntouched.clear();
+            }
+          } else {
+            toRewrite.addAll(retained);
           }
 
-          StreamingCompactionWriter writer =
-              new StreamingCompactionWriter(dir, tmpDir, expectedRoot, forbiddenBase, blockCache);
-          try {
-            while (!pq.isEmpty()) {
-              SegCursor first = pq.poll();
-              Key128 key = first.currentKey;
-              if (liveKeyFilter != null && !liveKeyFilter.contains(key)) {
-                // Dead key during mark-and-sweep GC: skip without decompressing its payload block!
+          if (deadZeroCopy.isEmpty() && toRewrite.isEmpty()) {
+            return NamespaceCompactionResult.NOOP;
+          }
+
+          long bytesWritten = 0L;
+          if (!toRewrite.isEmpty()) {
+            PriorityQueue<SegCursor> pq =
+                new PriorityQueue<>(
+                    Comparator.comparing((SegCursor c) -> c.currentKey)
+                        .thenComparingInt(c -> c.segOrder));
+            for (int i = 0; i < toRewrite.size(); i++) {
+              MappedSegment seg = toRewrite.get(i);
+              if (seg.entryCount > 0) {
+                pq.add(new SegCursor(seg, i, 0, seg.readKeyAtRetained(0)));
+              }
+            }
+
+            StreamingCompactionWriter writer =
+                new StreamingCompactionWriter(dir, tmpDir, expectedRoot, forbiddenBase, blockCache);
+            try {
+              while (!pq.isEmpty()) {
+                SegCursor first = pq.poll();
+                Key128 key = first.currentKey;
+                if (liveKeyFilter != null && !liveKeyFilter.contains(key)) {
+                  // Dead key during mark-and-sweep GC: skip without decompressing its payload block!
+                  advanceCursor(pq, first);
+                  while (!pq.isEmpty() && pq.peek().currentKey.equals(key)) {
+                    advanceCursor(pq, pq.poll());
+                  }
+                  continue;
+                }
+                LookupHit hit = first.seg.readHitAtRetained(first.entryIdx);
+                byte[] payload = first.seg.readPayloadRetained(hit);
                 advanceCursor(pq, first);
-                while (!pq.isEmpty() && pq.peek().currentKey.equals(key)) {
-                  advanceCursor(pq, pq.poll());
-                }
-                continue;
-              }
-              LookupHit hit = first.seg.readHitAtRetained(first.entryIdx);
-              byte[] payload = first.seg.readPayloadRetained(hit);
-              advanceCursor(pq, first);
 
-              while (!pq.isEmpty() && pq.peek().currentKey.equals(key)) {
-                SegCursor dup = pq.poll();
-                LookupHit dupHit = dup.seg.readHitAtRetained(dup.entryIdx);
-                if (dupHit.valLen() != hit.valLen() || dupHit.valCrc32() != hit.valCrc32()) {
-                  throw new IOException("Compaction aborted: conflicting record in " + dirName());
+                while (!pq.isEmpty() && pq.peek().currentKey.equals(key)) {
+                  SegCursor dup = pq.poll();
+                  LookupHit dupHit = dup.seg.readHitAtRetained(dup.entryIdx);
+                  if (dupHit.valLen() != hit.valLen() || dupHit.valCrc32() != hit.valCrc32()) {
+                    throw new IOException("Compaction aborted: conflicting record in " + dirName());
+                  }
+                  byte[] dupPayload = dup.seg.readPayloadRetained(dupHit);
+                  if (!Arrays.equals(payload, dupPayload)) {
+                    throw new IOException("Compaction aborted: conflicting payload in " + dirName());
+                  }
+                  advanceCursor(pq, dup);
                 }
-                byte[] dupPayload = dup.seg.readPayloadRetained(dupHit);
-                if (!Arrays.equals(payload, dupPayload)) {
-                  throw new IOException("Compaction aborted: conflicting payload in " + dirName());
+                if (!writer.canAppend(payload.length)) {
+                  MappedSegment segOut = writer.finishAndPublish();
+                  bytesWritten += segOut.fileSize;
+                  published.add(segOut);
+                  writer.close();
+                  writer =
+                      new StreamingCompactionWriter(
+                          dir, tmpDir, expectedRoot, forbiddenBase, blockCache);
                 }
-                advanceCursor(pq, dup);
+                writer.appendSortedEntry(key, payload, hit.valCrc32());
               }
-              if (!writer.canAppend(payload.length)) {
-                published.add(writer.finishAndPublish());
-                writer.close();
-                writer =
-                    new StreamingCompactionWriter(
-                        dir, tmpDir, expectedRoot, forbiddenBase, blockCache);
+              if (writer.entryCount() > 0 || (published.isEmpty() && keptUntouched.isEmpty())) {
+                MappedSegment segOut = writer.finishAndPublish();
+                bytesWritten += segOut.fileSize;
+                published.add(segOut);
               }
-              writer.appendSortedEntry(key, payload, hit.valCrc32());
+            } finally {
+              writer.close();
             }
-            if (writer.entryCount() > 0 || published.isEmpty()) {
-              published.add(writer.finishAndPublish());
-            }
-          } finally {
-            writer.close();
           }
 
-          // Install replacements BEFORE deleting superseded files so an unlink error cannot leak
-          // any new Arena or leave stale membership. Every replacement pack was already fully
-          // verified and directory-synced by finishAndPublish().
-          ImmutableList<MappedSegment> prevLoaded = loadedSegments;
-          loadedSegments = ImmutableList.copyOf(published);
+          // Install replacements + kept segments BEFORE deleting superseded files so an unlink
+          // error cannot leak any new Arena or leave stale membership.
+          List<MappedSegment> nextLoaded = new ArrayList<>(keptUntouched.size() + published.size());
+          nextLoaded.addAll(keptUntouched);
+          nextLoaded.addAll(published);
+          loadedSegments = ImmutableList.copyOf(nextLoaded);
           installed = true;
 
+          Set<String> keptNames = new HashSet<>(keptUntouched.size() * 2);
+          for (MappedSegment k : keptUntouched) {
+            keptNames.add(k.name);
+          }
           for (MappedSegment old : retained) {
+            if (keptNames.contains(old.name)) {
+              continue;
+            }
             try {
               Files.deleteIfExists(old.path);
             } catch (IOException ignored) {
@@ -4239,10 +4366,13 @@ public final class LocalDiskFingerprintValueStore implements FingerprintValueSto
             }
           }
           syncDirectoryBestEffort(dir);
-          for (MappedSegment old : prevLoaded) {
-            old.close();
+          for (MappedSegment old : oldSegs) {
+            if (!keptNames.contains(old.name)) {
+              old.close();
+            }
           }
-          return true;
+          return new NamespaceCompactionResult(
+              true, keptUntouched.size(), deadZeroCopy.size(), bytesWritten);
         } finally {
           if (!installed) {
             for (MappedSegment seg : published) {

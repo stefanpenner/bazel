@@ -21,6 +21,7 @@ import static com.google.devtools.build.lib.util.StringEncoding.unicodeToInterna
 
 import build.bazel.remote.execution.v2.Digest;
 import build.bazel.remote.execution.v2.DigestFunction;
+import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.actions.Action;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
@@ -71,11 +72,15 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
 /** Output service implementation for the remote build with local output service daemon. */
 public class BazelOutputService implements OutputService {
+
+  private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
 
   private final String outputBaseId;
   private final Supplier<Path> execRootSupplier;
@@ -94,6 +99,12 @@ public class BazelOutputService implements OutputService {
 
   @Nullable private String buildId;
   @Nullable private PathFragment outputPathTarget;
+  private final AtomicBoolean xattrObservedForOutputPath = new AtomicBoolean(false);
+  private final AtomicLong xattrFastDigestHits = new AtomicLong();
+  private final AtomicLong xattrNullShortCircuits = new AtomicLong();
+  private final AtomicLong batchStatFallbackCalls = new AtomicLong();
+  private final AtomicLong batchStatBatchCalls = new AtomicLong();
+  private final AtomicLong batchStatNanos = new AtomicLong();
 
   public BazelOutputService(
       Path outputBase,
@@ -389,6 +400,17 @@ public class BazelOutputService implements OutputService {
                   .setExecution(Execution.newBuilder().setCode(Code.EXECUTION_UNKNOWN))
                   .build()));
     } finally {
+      long xHits = xattrFastDigestHits.get();
+      long xNulls = xattrNullShortCircuits.get();
+      long bsFallback = batchStatFallbackCalls.get();
+      long bsBatch = batchStatBatchCalls.get();
+      long bsNs = batchStatNanos.get();
+      if (xHits + xNulls + bsFallback + bsBatch > 0) {
+        logger.atInfo().log(
+            "BazelOutputService[build=%s]: xattr_hits=%d xattr_null_skip=%d"
+                + " batchstat_fallback=%d batchstat_batch=%d batchstat_ms=%.2f",
+            this.buildId, xHits, xNulls, bsFallback, bsBatch, bsNs / 1e6);
+      }
       this.buildId = null;
       this.outputPathTarget = null;
     }
@@ -680,6 +702,7 @@ public class BazelOutputService implements OutputService {
         ++index;
       }
 
+      batchStatBatchCalls.incrementAndGet();
       var response = BazelOutputService.this.batchStat(request.build());
       if (response.getResponsesCount() != request.getPathsCount()) {
         throw new IOException(
@@ -757,16 +780,21 @@ public class BazelOutputService implements OutputService {
 
   private BatchStatResponse batchStat(BatchStatRequest request)
       throws IOException, InterruptedException {
-    return retrier.execute(
-        () ->
-            channel.withChannelBlocking(
-                channel -> {
-                  try (var sc = Profiler.instance().profile("BazelOutputService.BatchStat")) {
-                    return BazelOutputServiceGrpc.newBlockingStub(channel).batchStat(request);
-                  } catch (StatusRuntimeException e) {
-                    throw new IOException(e);
-                  }
-                }));
+    long t0 = System.nanoTime();
+    try {
+      return retrier.execute(
+          () ->
+              channel.withChannelBlocking(
+                  channel -> {
+                    try (var sc = Profiler.instance().profile("BazelOutputService.BatchStat")) {
+                      return BazelOutputServiceGrpc.newBlockingStub(channel).batchStat(request);
+                    } catch (StatusRuntimeException e) {
+                      throw new IOException(e);
+                    }
+                  }));
+    } finally {
+      batchStatNanos.addAndGet(System.nanoTime() - t0);
+    }
   }
 
   @Override
@@ -789,6 +817,29 @@ public class BazelOutputService implements OutputService {
           return super.getFastDigest(path);
         }
 
+        // Fast path: when the mounted output filesystem exposes a verified digest xattr
+        // (e.g. --unix_digest_hash_attribute_name=bazelfs.sha256), read it directly via VFS
+        // (~0.01 ms) instead of issuing a 1-path blocking gRPC BatchStat RPC.
+        try {
+          byte[] fastDigest = super.getFastDigest(path);
+          if (fastDigest != null) {
+            xattrObservedForOutputPath.set(true);
+            xattrFastDigestHits.incrementAndGet();
+            return fastDigest;
+          }
+          if (xattrObservedForOutputPath.get()) {
+            xattrNullShortCircuits.incrementAndGet();
+            return null;
+          }
+        } catch (FileNotFoundException e) {
+          if (xattrObservedForOutputPath.get()) {
+            throw e;
+          }
+          // Before xattr support is confirmed on this mount, fall back to BatchStat so
+          // remote output services without local VFS backing keep exact semantics.
+        }
+
+        batchStatFallbackCalls.incrementAndGet();
         var request =
             BatchStatRequest.newBuilder()
                 .setBuildId(buildId)

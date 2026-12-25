@@ -698,6 +698,10 @@ public class UploadManifest {
 
     waitForBulkTransfer(uploadFutures);
 
+    if (combinedCache.hasRemoteCache() && context.getWriteCachePolicy().allowRemoteCache()) {
+      combinedCache.markDigestsPresentRemotely(allDigests);
+    }
+
     // The action result must be uploaded after the Action and Command protos per the REAPI
     // protocol. We choose to upload it after all other blobs since this has historically been the
     // case and action results may fail to validate server-side if they are accessed before all

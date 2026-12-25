@@ -163,6 +163,13 @@ public class RemoteExecutionCache extends CombinedCache implements MerkleTreeUpl
     this.remotePathChecker = remotePathChecker;
   }
 
+  @Override
+  public void markDigestsPresentRemotely(Iterable<Digest> digests) {
+    for (Digest digest : digests) {
+      findMissingCache.put(digest, false);
+    }
+  }
+
   /**
    * Ensures that the tree structure of the inputs, the input files themselves, and the command are
    * available in the remote cache, such that the tree can be reassembled and executed on another

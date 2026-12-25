@@ -2290,8 +2290,11 @@ public final class LocalDiskFingerprintValueStoreTest {
       LocalDiskFingerprintValueStore.CompactionStats stats =
           store.compactWithLiveChunkGc(meta, mId, /* retainManifests= */ 1);
       assertThat(stats.chunksRewritten()).isTrue();
-      // 35 live entries with max 10 entries/pack -> 4 verified packs (10 + 10 + 10 + 5)!
+      // Segment 1 had 0 live keys (dropped zero-copy); 35 live entries in segment 2 roll over
+      // into 4 verified packs (10 + 10 + 10 + 5)!
+      assertThat(stats.chunkSegmentsDroppedZeroCopy()).isEqualTo(1);
       assertThat(stats.chunkSegmentsAfter()).isEqualTo(4);
+      assertThat(stats.bytesWritten()).isGreaterThan(0L);
     } finally {
       LocalDiskFingerprintValueStore.setMaxIndexEntriesPerPackForTesting(0);
     }

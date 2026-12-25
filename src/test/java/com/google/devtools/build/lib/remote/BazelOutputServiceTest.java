@@ -14,10 +14,12 @@
 package com.google.devtools.build.lib.remote;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import build.bazel.remote.execution.v2.Digest;
 import com.google.devtools.build.lib.actions.Action;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.ArtifactRoot;
@@ -26,27 +28,36 @@ import com.google.devtools.build.lib.actions.FileStateType;
 import com.google.devtools.build.lib.actions.OutputMetadataStore;
 import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
 import com.google.devtools.build.lib.events.EventHandler;
+import com.google.devtools.build.lib.remote.BazelOutputServiceProto.BatchStatRequest;
+import com.google.devtools.build.lib.remote.BazelOutputServiceProto.BatchStatResponse;
 import com.google.devtools.build.lib.remote.BazelOutputServiceProto.FinalizeArtifactsRequest;
 import com.google.devtools.build.lib.remote.BazelOutputServiceProto.FinalizeArtifactsResponse;
 import com.google.devtools.build.lib.remote.BazelOutputServiceProto.StageArtifactsRequest;
 import com.google.devtools.build.lib.remote.BazelOutputServiceProto.StageArtifactsResponse;
 import com.google.devtools.build.lib.remote.BazelOutputServiceProto.StartBuildRequest;
 import com.google.devtools.build.lib.remote.BazelOutputServiceProto.StartBuildResponse;
+import com.google.devtools.build.lib.remote.BazelOutputServiceREv2Proto.FileArtifactLocator;
 import com.google.devtools.build.lib.remote.RemoteExecutionService.ActionResultMetadata.FileMetadata;
 import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.SyscallCache;
+import com.google.devtools.build.lib.vfs.XattrProvider;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
+import com.google.protobuf.Any;
 import com.google.rpc.Status;
 import io.grpc.Channel;
 import io.grpc.Server;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.StreamObserver;
+import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.junit.After;
 import org.junit.Before;
@@ -63,6 +74,8 @@ public class BazelOutputServiceTest {
       extends BazelOutputServiceGrpc.BazelOutputServiceImplBase {
     private final List<StageArtifactsRequest> stageRequests = new ArrayList<>();
     private final List<FinalizeArtifactsRequest> finalizeRequests = new ArrayList<>();
+    private final List<BatchStatRequest> batchStatRequests = new ArrayList<>();
+    private final Map<String, Digest> batchStatFiles = new HashMap<>();
 
     @Override
     public void startBuild(
@@ -96,12 +109,46 @@ public class BazelOutputServiceTest {
       responseObserver.onCompleted();
     }
 
+    @Override
+    public void batchStat(
+        BatchStatRequest request, StreamObserver<BatchStatResponse> responseObserver) {
+      batchStatRequests.add(request);
+      BatchStatResponse.Builder response = BatchStatResponse.newBuilder();
+      for (String p : request.getPathsList()) {
+        Digest d = batchStatFiles.get(p);
+        if (d != null) {
+          response.addResponses(
+              BatchStatResponse.StatResponse.newBuilder()
+                  .setStat(
+                      BatchStatResponse.Stat.newBuilder()
+                          .setFile(
+                              BatchStatResponse.Stat.File.newBuilder()
+                                  .setLocator(
+                                      Any.pack(
+                                          FileArtifactLocator.newBuilder().setDigest(d).build()))))
+                  .build());
+        } else {
+          response.addResponses(BatchStatResponse.StatResponse.getDefaultInstance());
+        }
+      }
+      responseObserver.onNext(response.build());
+      responseObserver.onCompleted();
+    }
+
     List<StageArtifactsRequest> getStageRequests() {
       return stageRequests;
     }
 
     List<FinalizeArtifactsRequest> getFinalizeRequests() {
       return finalizeRequests;
+    }
+
+    List<BatchStatRequest> getBatchStatRequests() {
+      return batchStatRequests;
+    }
+
+    void putBatchStatFile(String relPath, Digest digest) {
+      batchStatFiles.put(relPath, digest);
     }
   }
 
@@ -311,5 +358,55 @@ public class BazelOutputServiceTest {
     // We expect exactly 1 request (the one containing the giant artifact).
     assertThat(fakeService.getFinalizeRequests()).hasSize(1);
     assertThat(fakeService.getFinalizeRequests().get(0).getArtifactsCount()).isEqualTo(1);
+  }
+
+  @Test
+  public void getXattrProvider_prefersDelegateFastDigestAndSkipsBatchStat() throws Exception {
+    BazelOutputService service = createService(10000);
+    Path staged = outputPath.getRelative("bin/staged.o");
+    Path dirty = outputPath.getRelative("bin/dirty.o");
+    Path missing = outputPath.getRelative("bin/missing.o");
+    byte[] stagedDigest = DigestUtil.toBinaryDigest(digestUtil.compute(new byte[] {7, 8, 9}));
+
+    XattrProvider delegate =
+        new XattrProvider() {
+          @Override
+          public byte[] getFastDigest(Path path) throws IOException {
+            if (path.equals(staged)) {
+              return stagedDigest;
+            }
+            if (path.equals(dirty)) {
+              return null;
+            }
+            throw new FileNotFoundException(path.getPathString());
+          }
+        };
+
+    XattrProvider provider = service.getXattrProvider(delegate);
+    assertThat(provider.getFastDigest(staged)).isEqualTo(stagedDigest);
+    // Subsequent dirty (null) and missing (ENOENT) queries short-circuit without BatchStat.
+    assertThat(provider.getFastDigest(dirty)).isNull();
+    assertThrows(FileNotFoundException.class, () -> provider.getFastDigest(missing));
+    assertThat(fakeService.getBatchStatRequests()).isEmpty();
+  }
+
+  @Test
+  public void getXattrProvider_fallsBackToBatchStatWhenDelegateHasNoXattr() throws Exception {
+    BazelOutputService service = createService(10000);
+    Digest expected = digestUtil.compute(new byte[] {1, 2, 3, 4});
+    fakeService.putBatchStatFile("bin/remote.o", expected);
+
+    XattrProvider delegate =
+        new XattrProvider() {
+          @Override
+          public byte[] getFastDigest(Path path) {
+            return null;
+          }
+        };
+
+    XattrProvider provider = service.getXattrProvider(delegate);
+    byte[] got = provider.getFastDigest(outputPath.getRelative("bin/remote.o"));
+    assertThat(got).isEqualTo(DigestUtil.toBinaryDigest(expected));
+    assertThat(fakeService.getBatchStatRequests()).hasSize(1);
   }
 }

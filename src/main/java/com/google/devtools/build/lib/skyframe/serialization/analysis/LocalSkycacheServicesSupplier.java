@@ -669,7 +669,8 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
       long chunkBytesBefore = store.getLoadedChunkTotalBytes();
       if (gcEnabled && chunkBytesBefore > maxChunksBytes) {
         LocalDiskFingerprintValueStore.CompactionStats stats =
-            store.compactWithLiveChunkGc(metaStore, manifestFileId, /* retainManifests= */ 2);
+            store.compactWithLiveChunkGc(
+                metaStore, manifestFileId, /* retainManifests= */ 2, maxChunksBytes);
         long chunkBytesAfter = store.getLoadedChunkTotalBytes();
         if (stats.chunksRewritten()) {
           if (reporter != null) {
@@ -677,14 +678,18 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
                 Event.info(
                     String.format(
                         "Local Skycache v5 GC compacted: chunks %d -> %d"
-                            + " (%.1f MB -> %.1f MB, manifestsPruned=%d,"
-                            + " invPruned=%d)",
+                            + " (%.1f MB -> %.1f MB, kept=%d, dropped=%d, wrote=%.1f MB,"
+                            + " manifestsPruned=%d, invPruned=%d, %d ms)",
                         stats.chunkSegmentsBefore(),
                         stats.chunkSegmentsAfter(),
                         chunkBytesBefore / (1024.0 * 1024.0),
                         chunkBytesAfter / (1024.0 * 1024.0),
+                        stats.chunkSegmentsKept(),
+                        stats.chunkSegmentsDroppedZeroCopy(),
+                        stats.bytesWritten() / (1024.0 * 1024.0),
                         stats.manifestsPruned(),
-                        stats.invDirsPruned())));
+                        stats.invDirsPruned(),
+                        stats.elapsedMs())));
           }
           pruneBaselineRdepsDirs(cacheRoot, metaStore);
           return;
@@ -698,13 +703,15 @@ public final class LocalSkycacheServicesSupplier implements RemoteAnalysisCachin
           reporter.handle(
               Event.info(
                   String.format(
-                      "Local Skycache v5 compacted: chunks %d -> %d,"
-                          + " invCompacted=%d, manifestsPruned=%d, invPruned=%d",
+                      "Local Skycache v5 compacted: chunks %d -> %d, wrote=%.1f MB,"
+                          + " invCompacted=%d, manifestsPruned=%d, invPruned=%d, %d ms",
                       stats.chunkSegmentsBefore(),
                       stats.chunkSegmentsAfter(),
+                      stats.bytesWritten() / (1024.0 * 1024.0),
                       stats.invNamespacesCompacted(),
                       stats.manifestsPruned(),
-                      stats.invDirsPruned())));
+                      stats.invDirsPruned(),
+                      stats.elapsedMs())));
         }
         pruneBaselineRdepsDirs(cacheRoot, metaStore);
         return;

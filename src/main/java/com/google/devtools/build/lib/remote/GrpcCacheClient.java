@@ -76,9 +76,14 @@ import io.grpc.stub.ClientResponseObserver;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
@@ -131,6 +136,27 @@ public class GrpcCacheClient extends RemoteCacheClient implements MissingDigests
   private final RemoteRetrier retrier;
   private final ByteStreamUploader uploader;
   private final int maxMissingBlobsDigestsPerMessage;
+
+  private static final Executor FIND_MISSING_COALESCE_TIMER =
+      CompletableFuture.delayedExecutor(2, TimeUnit.MILLISECONDS);
+
+  private record PendingFindMissingCall(
+      RemoteActionExecutionContext context,
+      ImmutableSet<Digest> requestedDigests,
+      SettableFuture<ImmutableSet<Digest>> future) {}
+
+  private final Object findMissingLock = new Object();
+  private int inFlightFindMissingRpcs = 0;
+  private boolean findMissingFlushScheduled = false;
+  private final List<PendingFindMissingCall> pendingFindMissingCalls = new ArrayList<>();
+  private final LinkedHashSet<Digest> pendingFindMissingDigests = new LinkedHashSet<>();
+
+  private final AtomicLong findMissingCallerCount = new AtomicLong();
+  private final AtomicLong findMissingRpcCount = new AtomicLong();
+  private final AtomicLong findMissingDigestsIn = new AtomicLong();
+  private final AtomicLong findMissingDigestsSent = new AtomicLong();
+  private final AtomicLong findMissingCoalescedBatches = new AtomicLong();
+  private final AtomicLong findMissingRpcNanos = new AtomicLong();
 
   private final AtomicBoolean closed = new AtomicBoolean();
 
@@ -313,6 +339,20 @@ public class GrpcCacheClient extends RemoteCacheClient implements MissingDigests
     if (closed.getAndSet(true)) {
       return;
     }
+    flushPendingFindMissing();
+    long callers = findMissingCallerCount.get();
+    if (callers > 0) {
+      long rpcs = findMissingRpcCount.get();
+      long dIn = findMissingDigestsIn.get();
+      long dSent = findMissingDigestsSent.get();
+      long coalesced = findMissingCoalescedBatches.get();
+      double savedPct = callers > 0 ? Math.max(0.0, (1.0 - (double) rpcs / callers) * 100.0) : 0.0;
+      double avgMs = rpcs > 0 ? (findMissingRpcNanos.get() / 1e6) / rpcs : 0.0;
+      logger.atInfo().log(
+          "GrpcCacheClient.findMissing: callers=%d rpcs=%d (saved=%.1f%%) coalesced_batches=%d"
+              + " digests_in=%d digests_sent=%d avg_rpc_ms=%.2f",
+          callers, rpcs, savedPct, coalesced, dIn, dSent, avgMs);
+    }
     channel.release();
   }
 
@@ -329,9 +369,133 @@ public class GrpcCacheClient extends RemoteCacheClient implements MissingDigests
   @Override
   public ListenableFuture<ImmutableSet<Digest>> findMissingDigests(
       RemoteActionExecutionContext context, Iterable<Digest> digests) {
-    if (Iterables.isEmpty(digests)) {
+    ImmutableSet<Digest> uniqueDigests = ImmutableSet.copyOf(digests);
+    if (uniqueDigests.isEmpty()) {
       return Futures.immediateFuture(ImmutableSet.of());
     }
+    findMissingCallerCount.incrementAndGet();
+    findMissingDigestsIn.addAndGet(uniqueDigests.size());
+
+    // Adaptive zero-idle-penalty coalescing:
+    // - If no FindMissingBlobs RPC is currently in flight (idle / single-threaded), dispatch
+    //   immediately with 0 ms delay.
+    // - If an RPC is already in flight (parallel build wave), coalesce concurrent callers into
+    //   one deduplicated batch flushed within 2 ms, on batch limit, or when the in-flight RPC
+    //   completes.
+    List<PendingFindMissingCall> toDispatch = null;
+    List<Digest> digestsToDispatch = null;
+    SettableFuture<ImmutableSet<Digest>> callerFuture = SettableFuture.create();
+    boolean scheduleTimer = false;
+
+    synchronized (findMissingLock) {
+      if (inFlightFindMissingRpcs == 0 && pendingFindMissingCalls.isEmpty()) {
+        inFlightFindMissingRpcs++;
+        toDispatch = List.of(new PendingFindMissingCall(context, uniqueDigests, callerFuture));
+        digestsToDispatch = new ArrayList<>(uniqueDigests);
+      } else {
+        pendingFindMissingCalls.add(
+            new PendingFindMissingCall(context, uniqueDigests, callerFuture));
+        pendingFindMissingDigests.addAll(uniqueDigests);
+        if (pendingFindMissingDigests.size() >= maxMissingBlobsDigestsPerMessage || closed.get()) {
+          inFlightFindMissingRpcs++;
+          toDispatch = new ArrayList<>(pendingFindMissingCalls);
+          digestsToDispatch = new ArrayList<>(pendingFindMissingDigests);
+          pendingFindMissingCalls.clear();
+          pendingFindMissingDigests.clear();
+          findMissingFlushScheduled = false;
+        } else if (!findMissingFlushScheduled) {
+          findMissingFlushScheduled = true;
+          scheduleTimer = true;
+        }
+      }
+    }
+
+    if (scheduleTimer) {
+      FIND_MISSING_COALESCE_TIMER.execute(this::flushPendingFindMissing);
+    }
+    if (toDispatch != null) {
+      dispatchFindMissingBatch(toDispatch, digestsToDispatch);
+    }
+    return callerFuture;
+  }
+
+  private void flushPendingFindMissing() {
+    List<PendingFindMissingCall> toDispatch;
+    List<Digest> digestsToDispatch;
+    synchronized (findMissingLock) {
+      findMissingFlushScheduled = false;
+      if (pendingFindMissingCalls.isEmpty()) {
+        return;
+      }
+      inFlightFindMissingRpcs++;
+      toDispatch = new ArrayList<>(pendingFindMissingCalls);
+      digestsToDispatch = new ArrayList<>(pendingFindMissingDigests);
+      pendingFindMissingCalls.clear();
+      pendingFindMissingDigests.clear();
+    }
+    dispatchFindMissingBatch(toDispatch, digestsToDispatch);
+  }
+
+  private void dispatchFindMissingBatch(
+      List<PendingFindMissingCall> callers, List<Digest> digests) {
+    if (callers.size() > 1) {
+      findMissingCoalescedBatches.incrementAndGet();
+    }
+    RemoteActionExecutionContext context = callers.get(0).context();
+    long t0 = System.nanoTime();
+    ListenableFuture<ImmutableSet<Digest>> batchFuture;
+    try {
+      batchFuture = executeFindMissingDigests(context, digests);
+    } catch (Throwable t) {
+      batchFuture = Futures.immediateFailedFuture(t);
+    }
+    ListenableFuture<ImmutableSet<Digest>> resolvedFuture = batchFuture;
+
+    resolvedFuture.addListener(
+        () -> {
+          findMissingRpcNanos.addAndGet(System.nanoTime() - t0);
+          boolean flushNext = false;
+          synchronized (findMissingLock) {
+            inFlightFindMissingRpcs = Math.max(0, inFlightFindMissingRpcs - 1);
+            if (inFlightFindMissingRpcs == 0 && !pendingFindMissingCalls.isEmpty()) {
+              flushNext = true;
+            }
+          }
+          try {
+            ImmutableSet<Digest> allMissing = Futures.getDone(resolvedFuture);
+            if (callers.size() == 1) {
+              callers.get(0).future().set(allMissing);
+            } else {
+              for (PendingFindMissingCall caller : callers) {
+                if (allMissing.isEmpty()) {
+                  caller.future().set(ImmutableSet.of());
+                } else {
+                  ImmutableSet.Builder<Digest> sub = ImmutableSet.builder();
+                  for (Digest d : caller.requestedDigests()) {
+                    if (allMissing.contains(d)) {
+                      sub.add(d);
+                    }
+                  }
+                  caller.future().set(sub.build());
+                }
+              }
+            }
+          } catch (Throwable t) {
+            Throwable cause = t instanceof java.util.concurrent.ExecutionException ? t.getCause() : t;
+            for (PendingFindMissingCall caller : callers) {
+              caller.future().setException(cause);
+            }
+          } finally {
+            if (flushNext) {
+              flushPendingFindMissing();
+            }
+          }
+        },
+        MoreExecutors.directExecutor());
+  }
+
+  private ListenableFuture<ImmutableSet<Digest>> executeFindMissingDigests(
+      RemoteActionExecutionContext context, List<Digest> digests) {
     // Need to potentially split the digests into multiple requests.
     FindMissingBlobsRequest.Builder requestBuilder =
         FindMissingBlobsRequest.newBuilder()
@@ -341,12 +505,16 @@ public class GrpcCacheClient extends RemoteCacheClient implements MissingDigests
     for (Digest digest : digests) {
       requestBuilder.addBlobDigests(digest);
       if (requestBuilder.getBlobDigestsCount() == maxMissingBlobsDigestsPerMessage) {
+        findMissingRpcCount.incrementAndGet();
+        findMissingDigestsSent.addAndGet(requestBuilder.getBlobDigestsCount());
         getMissingDigestCalls.add(getMissingDigests(context, requestBuilder.build()));
         requestBuilder.clearBlobDigests();
       }
     }
 
     if (requestBuilder.getBlobDigestsCount() > 0) {
+      findMissingRpcCount.incrementAndGet();
+      findMissingDigestsSent.addAndGet(requestBuilder.getBlobDigestsCount());
       getMissingDigestCalls.add(getMissingDigests(context, requestBuilder.build()));
     }
 
@@ -364,6 +532,7 @@ public class GrpcCacheClient extends RemoteCacheClient implements MissingDigests
                 MoreExecutors.directExecutor());
 
     RequestMetadata requestMetadata = context.getRequestMetadata();
+    int totalDigests = digests.size();
     return Futures.catchingAsync(
         success,
         RuntimeException.class,
@@ -372,7 +541,7 @@ public class GrpcCacheClient extends RemoteCacheClient implements MissingDigests
                 new IOException(
                     String.format(
                         "findMissingBlobs(%d) for %s: %s",
-                        requestBuilder.getBlobDigestsCount(),
+                        totalDigests,
                         requestMetadata.getActionId(),
                         e.getMessage()),
                     e)),

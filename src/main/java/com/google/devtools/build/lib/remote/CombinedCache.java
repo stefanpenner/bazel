@@ -358,6 +358,12 @@ public class CombinedCache extends AbstractReferenceCounted {
     return immediateFuture(ImmutableSet.of());
   }
 
+  /**
+   * Records digests confirmed present in the remote CAS (e.g. after {@link UploadManifest}
+   * completes) so subsequent input presence checks skip redundant {@code FindMissingBlobs} queries.
+   */
+  public void markDigestsPresentRemotely(Iterable<Digest> digests) {}
+
   /** Returns whether the remote action cache supports updating action results. */
   public boolean remoteActionCacheSupportsUpdate() {
     try {

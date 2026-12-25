@@ -63,6 +63,7 @@ import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -767,23 +768,32 @@ final class LocalSkycacheRdepsWriter {
     // S6: Keep ONLY direct external artifact seeds (not full transitive BFS!) + analysis-level
     // external FileOp targets; `encodeTgr1` contracts them directly to first-retained main targets.
     TreeMap<String, TreeSet<Integer>> includeRootTargets = new TreeMap<>();
-    for (Map.Entry<String, List<Integer>> e : incRootArtSeeds.entrySet()) {
-      Set<Integer> hitActs =
-          bfsActions(
-              e.getValue(),
-              artToDsAdj,
-              dsToParentsAdj,
-              dsToActionsAdj,
-              declaredDsToActionsAdj,
-              actions);
-      TreeSet<Integer> tids = new TreeSet<>();
-      for (int aid : hitActs) {
-        if (actions.get(aid).discoversInputs) {
-          tids.add(actions.get(aid).targetId);
+    if (!incRootArtSeeds.isEmpty()) {
+      int[] artVisited = new int[artPaths.size()];
+      int[] dsVisited = new int[depSetCount];
+      int[] actVisited = new int[actions.size()];
+      int bfsStamp = 0;
+      ArrayDeque<Integer> artQ = new ArrayDeque<>(256);
+      ArrayDeque<Integer> dsQ = new ArrayDeque<>(256);
+      for (Map.Entry<String, List<Integer>> e : incRootArtSeeds.entrySet()) {
+        bfsStamp++;
+        TreeSet<Integer> tids =
+            bfsDiscoveringTargets(
+                e.getValue(),
+                artToDsAdj,
+                dsToParentsAdj,
+                dsToActionsAdj,
+                declaredDsToActionsAdj,
+                actions,
+                artVisited,
+                dsVisited,
+                actVisited,
+                bfsStamp,
+                artQ,
+                dsQ);
+        if (!tids.isEmpty()) {
+          includeRootTargets.put(e.getKey(), tids);
         }
-      }
-      if (!tids.isEmpty()) {
-        includeRootTargets.put(e.getKey(), tids);
       }
     }
 
@@ -1406,20 +1416,25 @@ final class LocalSkycacheRdepsWriter {
     return hitTids;
   }
 
-  private static Set<Integer> bfsActions(
+  private static TreeSet<Integer> bfsDiscoveringTargets(
       List<Integer> seedArts,
       List<List<Integer>> artToDs,
       List<List<Integer>> dsToParents,
       List<List<Integer>> dsToActions,
       List<List<Integer>> declaredDsToActions,
-      List<ActionRecord> actions) {
-    Set<Integer> seenArt = new HashSet<>();
-    Set<Integer> seenDs = new HashSet<>();
-    Set<Integer> seenAct = new HashSet<>();
-    ArrayDeque<Integer> artQ = new ArrayDeque<>();
-    ArrayDeque<Integer> dsQ = new ArrayDeque<>();
+      List<ActionRecord> actions,
+      int[] artVisited,
+      int[] dsVisited,
+      int[] actVisited,
+      int stamp,
+      ArrayDeque<Integer> artQ,
+      ArrayDeque<Integer> dsQ) {
+    artQ.clear();
+    dsQ.clear();
+    TreeSet<Integer> tids = new TreeSet<>();
     for (int a : seedArts) {
-      if (seenArt.add(a)) {
+      if (artVisited[a] != stamp) {
+        artVisited[a] = stamp;
         artQ.add(a);
       }
     }
@@ -1427,7 +1442,8 @@ final class LocalSkycacheRdepsWriter {
       while (!artQ.isEmpty()) {
         int a = artQ.poll();
         for (int ds : artToDs.get(a)) {
-          if (seenDs.add(ds)) {
+          if (dsVisited[ds] != stamp) {
+            dsVisited[ds] = stamp;
             dsQ.add(ds);
           }
         }
@@ -1438,23 +1454,36 @@ final class LocalSkycacheRdepsWriter {
       while (!dsQ.isEmpty()) {
         int ds = dsQ.poll();
         for (int p : dsToParents.get(ds)) {
-          if (seenDs.add(p)) {
+          if (dsVisited[p] != stamp) {
+            dsVisited[p] = stamp;
             dsQ.add(p);
           }
         }
         for (int actId : dsToActions.get(ds)) {
-          if (seenAct.add(actId)) {
-            for (int out : actions.get(actId).outputs) {
-              if (seenArt.add(out)) {
+          if (actVisited[actId] != stamp) {
+            actVisited[actId] = stamp;
+            ActionRecord ar = actions.get(actId);
+            if (ar.discoversInputs) {
+              tids.add(ar.targetId);
+            }
+            for (int out : ar.outputs) {
+              if (artVisited[out] != stamp) {
+                artVisited[out] = stamp;
                 artQ.add(out);
               }
             }
           }
         }
         for (int actId : declaredDsToActions.get(ds)) {
-          if (seenAct.add(actId)) {
-            for (int out : actions.get(actId).outputs) {
-              if (seenArt.add(out)) {
+          if (actVisited[actId] != stamp) {
+            actVisited[actId] = stamp;
+            ActionRecord ar = actions.get(actId);
+            if (ar.discoversInputs) {
+              tids.add(ar.targetId);
+            }
+            for (int out : ar.outputs) {
+              if (artVisited[out] != stamp) {
+                artVisited[out] = stamp;
                 artQ.add(out);
               }
             }
@@ -1462,7 +1491,16 @@ final class LocalSkycacheRdepsWriter {
         }
       }
     }
-    return seenAct;
+    return tids;
+  }
+
+  private static BitSet getOrCreateBitSet(BitSet[] table, int idx, int initialBits) {
+    BitSet bs = table[idx];
+    if (bs == null) {
+      bs = new BitSet(initialBits);
+      table[idx] = bs;
+    }
+    return bs;
   }
 
   /**
@@ -1570,14 +1608,12 @@ final class LocalSkycacheRdepsWriter {
       suiteAdj.set(suiteId, new ArrayList<>(mems));
     }
 
-    // 4. Top-down DepSetOfFiles propagation -> old target IDs (active & pruned).
-    List<TreeSet<Integer>> dsActive = new ArrayList<>(depSetCount);
-    List<TreeSet<Integer>> dsPruned = new ArrayList<>(depSetCount);
+    // 4. Top-down DepSetOfFiles propagation -> old target IDs (active & pruned) using BitSet.
+    BitSet[] dsActive = new BitSet[depSetCount];
+    BitSet[] dsPruned = new BitSet[depSetCount];
     List<List<Integer>> dsChildren = new ArrayList<>(depSetCount);
     int[] dsInDeg = new int[depSetCount];
     for (int i = 0; i < depSetCount; i++) {
-      dsActive.add(new TreeSet<>());
-      dsPruned.add(new TreeSet<>());
       dsChildren.add(new ArrayList<>());
     }
     for (int child = 0; child < depSetCount; child++) {
@@ -1587,14 +1623,28 @@ final class LocalSkycacheRdepsWriter {
           dsInDeg[child]++;
         }
       }
-      for (int aid : dsToActions.get(child)) {
-        if (aid >= 0 && aid < actions.size()) {
-          dsActive.get(child).add(actions.get(aid).targetId);
+      List<Integer> activeActs = dsToActions.get(child);
+      if (!activeActs.isEmpty()) {
+        BitSet bs = new BitSet(numOld);
+        for (int aid : activeActs) {
+          if (aid >= 0 && aid < actions.size()) {
+            bs.set(actions.get(aid).targetId);
+          }
+        }
+        if (!bs.isEmpty()) {
+          dsActive[child] = bs;
         }
       }
-      for (int aid : declaredDsToActions.get(child)) {
-        if (aid >= 0 && aid < actions.size()) {
-          dsPruned.get(child).add(actions.get(aid).targetId);
+      List<Integer> prunedActs = declaredDsToActions.get(child);
+      if (!prunedActs.isEmpty()) {
+        BitSet bs = new BitSet(numOld);
+        for (int aid : prunedActs) {
+          if (aid >= 0 && aid < actions.size()) {
+            bs.set(actions.get(aid).targetId);
+          }
+        }
+        if (!bs.isEmpty()) {
+          dsPruned[child] = bs;
         }
       }
     }
@@ -1606,14 +1656,24 @@ final class LocalSkycacheRdepsWriter {
     }
     while (!dsQ.isEmpty()) {
       int parent = dsQ.poll();
-      TreeSet<Integer> pa = dsActive.get(parent);
-      TreeSet<Integer> pp = dsPruned.get(parent);
+      BitSet pa = dsActive[parent];
+      BitSet pp = dsPruned[parent];
       for (int child : dsChildren.get(parent)) {
-        if (!pa.isEmpty()) {
-          dsActive.get(child).addAll(pa);
+        if (pa != null) {
+          BitSet ca = dsActive[child];
+          if (ca == null) {
+            dsActive[child] = (BitSet) pa.clone();
+          } else {
+            ca.or(pa);
+          }
         }
-        if (!pp.isEmpty()) {
-          dsPruned.get(child).addAll(pp);
+        if (pp != null) {
+          BitSet cp = dsPruned[child];
+          if (cp == null) {
+            dsPruned[child] = (BitSet) pp.clone();
+          } else {
+            cp.or(pp);
+          }
         }
         if (--dsInDeg[child] == 0) {
           dsQ.add(child);
@@ -1621,26 +1681,27 @@ final class LocalSkycacheRdepsWriter {
       }
     }
 
-    // 5. Build old-target edges + leaf file/tree maps.
+    // 5. Build old-target edges + leaf file/tree maps using BitSet.
     int nArt = artPaths.size();
-    List<TreeSet<Integer>> artProducers = new ArrayList<>(nArt);
+    List<List<Integer>> artProducers = new ArrayList<>(nArt);
     for (int i = 0; i < nArt; i++) {
-      artProducers.add(new TreeSet<>());
+      artProducers.add(null);
     }
     for (ActionRecord act : actions) {
       for (int outArt : act.outputs) {
         if (outArt >= 0 && outArt < nArt) {
-          artProducers.get(outArt).add(act.targetId);
+          List<Integer> pList = artProducers.get(outArt);
+          if (pList == null) {
+            pList = new ArrayList<>(2);
+            artProducers.set(outArt, pList);
+          }
+          pList.add(act.targetId);
         }
       }
     }
 
-    List<TreeSet<Integer>> oldActiveRdeps = new ArrayList<>(numOld);
-    List<TreeSet<Integer>> oldPrunedRdeps = new ArrayList<>(numOld);
-    for (int i = 0; i < numOld; i++) {
-      oldActiveRdeps.add(new TreeSet<>());
-      oldPrunedRdeps.add(new TreeSet<>());
-    }
+    BitSet[] oldActiveRdeps = new BitSet[numOld];
+    BitSet[] oldPrunedRdeps = new BitSet[numOld];
     // Bridge actionless forwarding rules (`filegroup`, `alias`, etc.) into `oldActiveRdeps` so
     // `glob()`-backed filegroups propagate to downstream consumers without InputFile FileOp leaks.
     boolean[] hasActions = new boolean[numOld];
@@ -1654,35 +1715,51 @@ final class LocalSkycacheRdepsWriter {
       if (depTid >= 0 && depTid < numOld) {
         String rc = oldTargets.get(depTid).ruleClass;
         if (!hasActions[depTid] || rc.equals("filegroup") || rc.equals("alias")) {
-          oldActiveRdeps.get(depTid).addAll(fe.getValue());
+          BitSet oar = getOrCreateBitSet(oldActiveRdeps, depTid, numOld);
+          for (int c : fe.getValue()) {
+            oar.set(c);
+          }
         }
       }
     }
-    TreeMap<String, TreeSet<Integer>> rawFileActive = new TreeMap<>(UTF8_ORDER);
-    TreeMap<String, TreeSet<Integer>> rawFilePruned = new TreeMap<>(UTF8_ORDER);
-    TreeMap<String, TreeSet<Integer>> rawTreeActive = new TreeMap<>(UTF8_ORDER);
+    TreeMap<String, BitSet> rawFileActive = new TreeMap<>(UTF8_ORDER);
+    TreeMap<String, BitSet> rawFilePruned = new TreeMap<>(UTF8_ORDER);
+    TreeMap<String, BitSet> rawTreeActive = new TreeMap<>(UTF8_ORDER);
+    BitSet actCons = new BitSet(numOld);
+    BitSet pruCons = new BitSet(numOld);
 
     for (int artId = 0; artId < nArt; artId++) {
-      TreeSet<Integer> actCons = new TreeSet<>();
-      TreeSet<Integer> pruCons = new TreeSet<>();
+      actCons.clear();
+      pruCons.clear();
       for (int ds : artToDs.get(artId)) {
         if (ds >= 0 && ds < depSetCount) {
-          actCons.addAll(dsActive.get(ds));
-          pruCons.addAll(dsPruned.get(ds));
+          BitSet da = dsActive[ds];
+          if (da != null) {
+            actCons.or(da);
+          }
+          BitSet dp = dsPruned[ds];
+          if (dp != null) {
+            pruCons.or(dp);
+          }
         }
       }
-      TreeSet<Integer> prods = artProducers.get(artId);
-      if (!prods.isEmpty()) {
+      if (!pruCons.isEmpty() && !actCons.isEmpty()) {
+        pruCons.andNot(actCons);
+      }
+      List<Integer> prods = artProducers.get(artId);
+      if (prods != null) {
+        boolean hasAct = !actCons.isEmpty();
+        boolean hasPru = !pruCons.isEmpty();
         for (int prod : prods) {
-          for (int cons : actCons) {
-            if (cons != prod) {
-              oldActiveRdeps.get(prod).add(cons);
-            }
+          if (hasAct) {
+            BitSet oar = getOrCreateBitSet(oldActiveRdeps, prod, numOld);
+            oar.or(actCons);
+            oar.clear(prod);
           }
-          for (int cons : pruCons) {
-            if (cons != prod && !actCons.contains(cons)) {
-              oldPrunedRdeps.get(prod).add(cons);
-            }
+          if (hasPru) {
+            BitSet opr = getOrCreateBitSet(oldPrunedRdeps, prod, numOld);
+            opr.or(pruCons);
+            opr.clear(prod);
           }
         }
       }
@@ -1693,18 +1770,14 @@ final class LocalSkycacheRdepsWriter {
         if (artIsTree.get(artId)) {
           String norm = stripTrailingSlashes(path);
           if (!actCons.isEmpty()) {
-            rawTreeActive.computeIfAbsent(norm, k -> new TreeSet<>()).addAll(actCons);
+            rawTreeActive.computeIfAbsent(norm, k -> new BitSet(numOld)).or(actCons);
           }
         } else {
           if (!actCons.isEmpty()) {
-            rawFileActive.computeIfAbsent(path, k -> new TreeSet<>()).addAll(actCons);
+            rawFileActive.computeIfAbsent(path, k -> new BitSet(numOld)).or(actCons);
           }
           if (!pruCons.isEmpty()) {
-            for (int c : pruCons) {
-              if (!actCons.contains(c)) {
-                rawFilePruned.computeIfAbsent(path, k -> new TreeSet<>()).add(c);
-              }
-            }
+            rawFilePruned.computeIfAbsent(path, k -> new BitSet(numOld)).or(pruCons);
           }
         }
       }
@@ -1731,11 +1804,14 @@ final class LocalSkycacheRdepsWriter {
                     if (u < 0 || u >= numOld) {
                       continue;
                     }
-                    for (int v : oldActiveRdeps.get(u)) {
-                      if (v >= 0 && v < numOld && oldToNew[v] >= 0) {
-                        ret.add(oldToNew[v]);
-                      } else if (seen.add(v)) {
-                        q.add(v);
+                    BitSet oar = oldActiveRdeps[u];
+                    if (oar != null) {
+                      for (int v = oar.nextSetBit(0); v >= 0; v = oar.nextSetBit(v + 1)) {
+                        if (v < numOld && oldToNew[v] >= 0) {
+                          ret.add(oldToNew[v]);
+                        } else if (seen.add(v)) {
+                          q.add(v);
+                        }
                       }
                     }
                   }
@@ -1763,22 +1839,28 @@ final class LocalSkycacheRdepsWriter {
                     if (u < 0 || u >= numOld) {
                       continue;
                     }
-                    for (int v : oldActiveRdeps.get(u)) {
-                      if (v >= 0 && v < numOld && oldToNew[v] >= 0) {
-                        if (!activeSet.contains(oldToNew[v])) {
-                          ret.add(oldToNew[v]);
+                    BitSet oar = oldActiveRdeps[u];
+                    if (oar != null) {
+                      for (int v = oar.nextSetBit(0); v >= 0; v = oar.nextSetBit(v + 1)) {
+                        if (v < numOld && oldToNew[v] >= 0) {
+                          if (!activeSet.contains(oldToNew[v])) {
+                            ret.add(oldToNew[v]);
+                          }
+                        } else if (seen.add(v)) {
+                          q.add(v);
                         }
-                      } else if (seen.add(v)) {
-                        q.add(v);
                       }
                     }
-                    for (int v : oldPrunedRdeps.get(u)) {
-                      if (v >= 0 && v < numOld && oldToNew[v] >= 0) {
-                        if (!activeSet.contains(oldToNew[v])) {
-                          ret.add(oldToNew[v]);
+                    BitSet opr = oldPrunedRdeps[u];
+                    if (opr != null) {
+                      for (int v = opr.nextSetBit(0); v >= 0; v = opr.nextSetBit(v + 1)) {
+                        if (v < numOld && oldToNew[v] >= 0) {
+                          if (!activeSet.contains(oldToNew[v])) {
+                            ret.add(oldToNew[v]);
+                          }
+                        } else if (seen.add(v)) {
+                          q.add(v);
                         }
-                      } else if (seen.add(v)) {
-                        q.add(v);
                       }
                     }
                   }
@@ -1796,27 +1878,33 @@ final class LocalSkycacheRdepsWriter {
       if (newU < 0) {
         continue;
       }
-      for (int oldV : oldActiveRdeps.get(oldU)) {
-        for (int r : contractActive.apply(oldV)) {
-          if (r != newU) {
-            targetRdepsSets.get(newU).add(r);
+      BitSet oar = oldActiveRdeps[oldU];
+      if (oar != null) {
+        for (int oldV = oar.nextSetBit(0); oldV >= 0; oldV = oar.nextSetBit(oldV + 1)) {
+          for (int r : contractActive.apply(oldV)) {
+            if (r != newU) {
+              targetRdepsSets.get(newU).add(r);
+            }
           }
-        }
-        for (int r : contractPruned.apply(oldV)) {
-          if (r != newU) {
-            prunedRdepsSets.get(newU).add(r);
+          for (int r : contractPruned.apply(oldV)) {
+            if (r != newU) {
+              prunedRdepsSets.get(newU).add(r);
+            }
           }
         }
       }
-      for (int oldV : oldPrunedRdeps.get(oldU)) {
-        for (int r : contractActive.apply(oldV)) {
-          if (r != newU) {
-            prunedRdepsSets.get(newU).add(r);
+      BitSet opr = oldPrunedRdeps[oldU];
+      if (opr != null) {
+        for (int oldV = opr.nextSetBit(0); oldV >= 0; oldV = opr.nextSetBit(oldV + 1)) {
+          for (int r : contractActive.apply(oldV)) {
+            if (r != newU) {
+              prunedRdepsSets.get(newU).add(r);
+            }
           }
-        }
-        for (int r : contractPruned.apply(oldV)) {
-          if (r != newU) {
-            prunedRdepsSets.get(newU).add(r);
+          for (int r : contractPruned.apply(oldV)) {
+            if (r != newU) {
+              prunedRdepsSets.get(newU).add(r);
+            }
           }
         }
       }
@@ -1834,8 +1922,9 @@ final class LocalSkycacheRdepsWriter {
     // 7. Contract leaf seed maps with UTF8_ORDER.
     TreeMap<String, TreeSet<Integer>> filesMap = new TreeMap<>(UTF8_ORDER);
     TreeMap<String, TreeSet<Integer>> prunedFilesMap = new TreeMap<>(UTF8_ORDER);
-    for (Map.Entry<String, TreeSet<Integer>> e : rawFileActive.entrySet()) {
-      for (int ot : e.getValue()) {
+    for (Map.Entry<String, BitSet> e : rawFileActive.entrySet()) {
+      BitSet bs = e.getValue();
+      for (int ot = bs.nextSetBit(0); ot >= 0; ot = bs.nextSetBit(ot + 1)) {
         for (int r : contractActive.apply(ot)) {
           filesMap.computeIfAbsent(e.getKey(), k -> new TreeSet<>()).add(r);
         }
@@ -1844,8 +1933,9 @@ final class LocalSkycacheRdepsWriter {
         }
       }
     }
-    for (Map.Entry<String, TreeSet<Integer>> e : rawFilePruned.entrySet()) {
-      for (int ot : e.getValue()) {
+    for (Map.Entry<String, BitSet> e : rawFilePruned.entrySet()) {
+      BitSet bs = e.getValue();
+      for (int ot = bs.nextSetBit(0); ot >= 0; ot = bs.nextSetBit(ot + 1)) {
         for (int r : contractActive.apply(ot)) {
           prunedFilesMap.computeIfAbsent(e.getKey(), k -> new TreeSet<>()).add(r);
         }
@@ -1935,11 +2025,12 @@ final class LocalSkycacheRdepsWriter {
         }
       }
     }
-    for (Map.Entry<String, TreeSet<Integer>> e : rawTreeActive.entrySet()) {
+    for (Map.Entry<String, BitSet> e : rawTreeActive.entrySet()) {
       String norm = stripTrailingSlashes(e.getKey());
       allDirs.add(norm);
       TreeSet<Integer> nt = dirTreeTgts.computeIfAbsent(norm, k -> new TreeSet<>());
-      for (int ot : e.getValue()) {
+      BitSet bs = e.getValue();
+      for (int ot = bs.nextSetBit(0); ot >= 0; ot = bs.nextSetBit(ot + 1)) {
         for (int r : contractActive.apply(ot)) {
           nt.add(r);
         }
@@ -1952,6 +2043,7 @@ final class LocalSkycacheRdepsWriter {
     Set<String> allExtRepos = new TreeSet<>(UTF8_ORDER);
     allExtRepos.addAll(extRepoArtSeeds.keySet());
     allExtRepos.addAll(extRepoFileOpTargets.keySet());
+    BitSet extOldTgts = new BitSet(numOld);
     for (String repo : allExtRepos) {
       Set<Integer> seenDs = new HashSet<>();
       List<Integer> arts = extRepoArtSeeds.get(repo);
@@ -1964,17 +2056,25 @@ final class LocalSkycacheRdepsWriter {
           }
         }
       }
-      Set<Integer> oldTgts = new HashSet<>();
+      extOldTgts.clear();
       for (int ds : seenDs) {
-        oldTgts.addAll(dsActive.get(ds));
-        oldTgts.addAll(dsPruned.get(ds));
+        BitSet da = dsActive[ds];
+        if (da != null) {
+          extOldTgts.or(da);
+        }
+        BitSet dp = dsPruned[ds];
+        if (dp != null) {
+          extOldTgts.or(dp);
+        }
       }
       TreeSet<Integer> fileOpTgts = extRepoFileOpTargets.get(repo);
       if (fileOpTgts != null) {
-        oldTgts.addAll(fileOpTgts);
+        for (int ot : fileOpTgts) {
+          extOldTgts.set(ot);
+        }
       }
       TreeSet<Integer> nt = new TreeSet<>();
-      for (int ot : oldTgts) {
+      for (int ot = extOldTgts.nextSetBit(0); ot >= 0; ot = extOldTgts.nextSetBit(ot + 1)) {
         for (int r : contractActive.apply(ot)) {
           nt.add(r);
         }

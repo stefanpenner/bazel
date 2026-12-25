@@ -1751,4 +1751,73 @@ public class GrpcCacheClientTest {
     IOException e = assertThrows(IOException.class, () -> downloadBlob(context, client, digest));
     assertThat(e).hasMessageThat().contains("Received more bytes than expected");
   }
+
+  @Test
+  public void findMissingDigests_coalescesConcurrentCallsIntoSingleRpc() throws Exception {
+    GrpcCacheClient client = newClient();
+    Digest d0 = DIGEST_UTIL.computeAsUtf8("d0");
+    Digest d1 = DIGEST_UTIL.computeAsUtf8("d1");
+    Digest d2 = DIGEST_UTIL.computeAsUtf8("d2");
+    Digest d3 = DIGEST_UTIL.computeAsUtf8("d3");
+    Digest dShared = DIGEST_UTIL.computeAsUtf8("shared");
+
+    java.util.concurrent.atomic.AtomicReference<StreamObserver<FindMissingBlobsResponse>>
+        firstRpcObserver = new java.util.concurrent.atomic.AtomicReference<>();
+    java.util.concurrent.atomic.AtomicInteger rpcCount = new java.util.concurrent.atomic.AtomicInteger();
+    List<FindMissingBlobsRequest> recordedRequests =
+        java.util.Collections.synchronizedList(new ArrayList<>());
+
+    serviceRegistry.addService(
+        new ContentAddressableStorageImplBase() {
+          @Override
+          public void findMissingBlobs(
+              FindMissingBlobsRequest request,
+              StreamObserver<FindMissingBlobsResponse> responseObserver) {
+            int callNum = rpcCount.incrementAndGet();
+            recordedRequests.add(request);
+            if (callNum == 1) {
+              // Keep RPC #1 in-flight without blocking directExecutor() so concurrent callers
+              // enqueue into the coalescing batch deterministically.
+              firstRpcObserver.set(responseObserver);
+              return;
+            }
+            FindMissingBlobsResponse.Builder resp = FindMissingBlobsResponse.newBuilder();
+            // Report d1 and dShared as missing; d0, d2, d3 as present.
+            for (Digest d : request.getBlobDigestsList()) {
+              if (d.equals(d1) || d.equals(dShared)) {
+                resp.addMissingBlobDigests(d);
+              }
+            }
+            responseObserver.onNext(resp.build());
+            responseObserver.onCompleted();
+          }
+        });
+
+    // Call #1 dispatches immediately (in-flight = 1) and stays open until we complete it below.
+    ListenableFuture<ImmutableSet<Digest>> f0 =
+        client.findMissingDigests(context, ImmutableList.of(d0));
+    assertThat(firstRpcObserver.get()).isNotNull();
+
+    // Calls #2, #3, #4 arrive while Call #1 is in flight and coalesce into ONE deduplicated RPC.
+    ListenableFuture<ImmutableSet<Digest>> f1 =
+        client.findMissingDigests(context, ImmutableList.of(d1, dShared));
+    ListenableFuture<ImmutableSet<Digest>> f2 =
+        client.findMissingDigests(context, ImmutableList.of(d2, dShared));
+    ListenableFuture<ImmutableSet<Digest>> f3 =
+        client.findMissingDigests(context, ImmutableList.of(d3, d1));
+
+    // Complete Call #1; completion flushes the single coalesced batch immediately.
+    firstRpcObserver.get().onNext(FindMissingBlobsResponse.getDefaultInstance());
+    firstRpcObserver.get().onCompleted();
+
+    assertThat(getFromFuture(f0)).isEmpty();
+    assertThat(getFromFuture(f1)).containsExactly(d1, dShared);
+    assertThat(getFromFuture(f2)).containsExactly(dShared);
+    assertThat(getFromFuture(f3)).containsExactly(d1);
+
+    // 4 logical callers must have executed in only 2 RPCs (call #1 + 1 coalesced batch).
+    assertThat(rpcCount.get()).isEqualTo(2);
+    assertThat(recordedRequests.get(1).getBlobDigestsList())
+        .containsExactly(d1, d2, d3, dShared);
+  }
 }
