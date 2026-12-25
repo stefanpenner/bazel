@@ -118,27 +118,27 @@ final class PackedActionCache implements Closeable {
     if (!supportsKey(hash) || closed) {
       return null;
     }
-    for (int attempt = 0; attempt < 2; attempt++) {
+    for (int attempt = 0; attempt < 4; attempt++) {
       FileChannel datCh;
       long gen;
       IndexEntry entry;
-      synchronized (readerMonitor) {
-        if (closed) {
-          return null;
-        }
-        ensureReaderUpToDateLocked();
-        if (datReadChannel == null || currentGen <= 0) {
-          return null;
-        }
-        entry = index.get(hash);
-        if (entry == null) {
-          return null;
-        }
-        datCh = datReadChannel;
-        gen = currentGen;
-      }
-
       try {
+        synchronized (readerMonitor) {
+          if (closed) {
+            return null;
+          }
+          ensureReaderUpToDateLocked();
+          if (datReadChannel == null || currentGen <= 0) {
+            return null;
+          }
+          entry = index.get(hash);
+          if (entry == null) {
+            return null;
+          }
+          datCh = datReadChannel;
+          gen = currentGen;
+        }
+
         byte[] val = readAndVerifyRecord(datCh, hash, entry.dataOffset(), entry.valLen());
         if (val != null) {
           long nowMs = System.currentTimeMillis();
@@ -148,7 +148,7 @@ final class PackedActionCache implements Closeable {
           return val;
         }
       } catch (ClosedChannelException | NoSuchFileException e) {
-        // Concurrent compaction or close; retry once after reloading generation.
+        // Concurrent compaction unlinked the generation mid-open or mid-read; reload and retry.
       }
       invalidateReader();
     }
@@ -167,9 +167,10 @@ final class PackedActionCache implements Closeable {
         FileLock ignored = lockCh.lock()) {
       long gen = readHeadGeneration();
       if (gen <= 0) {
-        gen = 1;
+        gen = maxExistingGeneration(dir) + 1;
         createEmptyGeneration(gen);
         writeHeadAtomic(gen);
+        sweepOrphanGenerations(dir, gen);
       }
 
       Path datPath = datPath(gen);
@@ -301,10 +302,11 @@ final class PackedActionCache implements Closeable {
       long oldDatSize = Files.size(oldDatPath);
       boolean deadSpaceHigh = oldDatSize > survivingBytes * 2 + (4L << 20);
       if (deletedEntries == 0 && !deadSpaceHigh) {
+        sweepOrphanGenerations(realDir, oldGen);
         return new CompactionStats(totalBefore, 0, 0);
       }
 
-      long newGen = oldGen + 1;
+      long newGen = Math.max(oldGen, maxExistingGeneration(realDir)) + 1;
       Path newDatPath = realDir.resolve("ac-" + newGen + ".dat");
       Path newIdxPath = realDir.resolve("ac-" + newGen + ".idx");
       Files.deleteIfExists(newDatPath);
@@ -345,8 +347,7 @@ final class PackedActionCache implements Closeable {
       }
 
       writeHeadAtomic(realDir, headPath, newGen);
-      Files.deleteIfExists(oldDatPath);
-      Files.deleteIfExists(oldIdxPath);
+      sweepOrphanGenerations(realDir, newGen);
       return new CompactionStats(totalBefore, deletedEntries, deletedBytes);
     } finally {
       jvmLock.unlock();
@@ -368,12 +369,20 @@ final class PackedActionCache implements Closeable {
       indexedBytes = 0;
       Path dPath = datPath(headGen);
       Path iPath = idxPath(headGen);
-      if (!Files.exists(dPath) || !Files.exists(iPath)) {
-        currentGen = -1;
-        return;
+      FileChannel newDat = FileChannel.open(dPath, StandardOpenOption.READ);
+      FileChannel newIdx;
+      try {
+        newIdx = FileChannel.open(iPath, StandardOpenOption.READ);
+      } catch (IOException e) {
+        try {
+          newDat.close();
+        } catch (IOException suppressed) {
+          e.addSuppressed(suppressed);
+        }
+        throw e;
       }
-      datReadChannel = FileChannel.open(dPath, StandardOpenOption.READ);
-      idxReadChannel = FileChannel.open(iPath, StandardOpenOption.READ);
+      datReadChannel = newDat;
+      idxReadChannel = newIdx;
       currentGen = headGen;
     }
     long idxSize = idxReadChannel.size();
@@ -436,6 +445,54 @@ final class PackedActionCache implements Closeable {
     }
     if (!Files.exists(idxPath(gen))) {
       Files.createFile(idxPath(gen));
+    }
+  }
+
+  private static long maxExistingGeneration(Path dir) throws IOException {
+    long max = 0;
+    try (var stream = Files.list(dir)) {
+      for (Path p : (Iterable<Path>) stream::iterator) {
+        long g = parseGenNumber(p.getFileName().toString());
+        if (g > max) {
+          max = g;
+        }
+      }
+    }
+    return max;
+  }
+
+  private static void sweepOrphanGenerations(Path dir, long activeGen) throws IOException {
+    try (var stream = Files.list(dir)) {
+      for (Path p : (Iterable<Path>) stream::iterator) {
+        String name = p.getFileName().toString();
+        long g = parseGenNumber(name);
+        if ((g > 0 && g != activeGen) || name.startsWith(".ac.head.")) {
+          try {
+            Files.deleteIfExists(p);
+          } catch (IOException ignored) {
+            // Best-effort cleanup of superseded generation or crashed temp file.
+          }
+        }
+      }
+    }
+  }
+
+  private static long parseGenNumber(String fileName) {
+    if (!fileName.startsWith("ac-")) {
+      return -1;
+    }
+    int dot = fileName.lastIndexOf('.');
+    if (dot <= 3) {
+      return -1;
+    }
+    String ext = fileName.substring(dot);
+    if (!ext.equals(".dat") && !ext.equals(".idx")) {
+      return -1;
+    }
+    try {
+      return Long.parseLong(fileName.substring(3, dot));
+    } catch (NumberFormatException e) {
+      return -1;
     }
   }
 

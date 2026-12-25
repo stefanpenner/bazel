@@ -34,9 +34,14 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -212,6 +217,253 @@ public final class PackedActionCacheTest {
     var stats = gc.run();
     assertThat(stats.totalEntries()).isAtLeast(160);
     assertThat(Files.exists(packDir.resolve("ac.head"))).isTrue();
+  }
+
+  @Test
+  public void nemesis_concurrentReadersWritersAndRapidCompactions_stayLinearizable()
+      throws Exception {
+    java.nio.file.Path packDir = nioRoot.resolve(PackedActionCache.PACK_DIR_NAME);
+    int keySpace = 32;
+    String[] keys = new String[keySpace];
+    ConcurrentHashMap<String, Set<String>> validValues = new ConcurrentHashMap<>();
+    for (int i = 0; i < keySpace; i++) {
+      keys[i] = digestOf("nemesis-key-" + i).getHash();
+      validValues.put(keys[i], ConcurrentHashMap.newKeySet());
+    }
+
+    AtomicBoolean stop = new AtomicBoolean(false);
+    AtomicLong reads = new AtomicLong();
+    AtomicLong hits = new AtomicLong();
+    AtomicLong writes = new AtomicLong();
+    AtomicLong compactions = new AtomicLong();
+
+    ExecutorService pool = Executors.newFixedThreadPool(9);
+    List<Future<?>> futures = new ArrayList<>();
+    try (PackedActionCache sharedA = new PackedActionCache(packDir, 0);
+        PackedActionCache sharedB = new PackedActionCache(packDir, 0)) {
+      // 4 writers continuously overwriting keys (creating dead space + hourly touches).
+      for (int w = 0; w < 4; w++) {
+        final int wid = w;
+        final PackedActionCache writer = (w % 2 == 0) ? sharedA : sharedB;
+        futures.add(
+            pool.submit(
+                () -> {
+                  int seq = 0;
+                  while (!stop.get()) {
+                    String k = keys[(seq + wid * 7) % keySpace];
+                    String v = "w" + wid + "-seq" + seq + "-pad-" + "x".repeat((seq % 64) + 1);
+                    validValues.get(k).add(v);
+                    writer.put(k, v.getBytes(UTF_8));
+                    writes.incrementAndGet();
+                    seq++;
+                  }
+                  return null;
+                }));
+      }
+
+      // 4 lock-free readers hammering get() across rapid generation swaps.
+      for (int r = 0; r < 4; r++) {
+        final int rid = r;
+        futures.add(
+            pool.submit(
+                () -> {
+                  try (PackedActionCache reader = new PackedActionCache(packDir, 0)) {
+                    int seq = 0;
+                    while (!stop.get()) {
+                      String k = keys[(seq + rid * 5) % keySpace];
+                      byte[] got = reader.get(k);
+                      reads.incrementAndGet();
+                      if (got != null) {
+                        hits.incrementAndGet();
+                        String s = new String(got, UTF_8);
+                        assertThat(validValues.get(k)).contains(s);
+                      }
+                      seq++;
+                    }
+                  }
+                  return null;
+                }));
+      }
+
+      // 1 aggressive compactor forcing generation swaps & unlinks while readers open files.
+      futures.add(
+          pool.submit(
+              () -> {
+                while (!stop.get()) {
+                  // Tight size cap forces frequent gen -> gen+1 rewrites & unlinks.
+                  PackedActionCache.compactDirectory(packDir, Optional.of(1024L), Optional.empty());
+                  compactions.incrementAndGet();
+                  Thread.sleep(5);
+                }
+                return null;
+              }));
+
+      Thread.sleep(1200);
+      stop.set(true);
+      for (Future<?> f : futures) {
+        f.get();
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+
+    assertThat(writes.get()).isGreaterThan(50L);
+    assertThat(reads.get()).isGreaterThan(100L);
+    assertThat(hits.get()).isGreaterThan(10L);
+    assertThat(compactions.get()).isGreaterThan(5L);
+
+    // Final compaction must leave at most 4 files (zero orphan generations).
+    PackedActionCache.compactDirectory(packDir, Optional.of(1024L), Optional.empty());
+    try (var stream = Files.list(packDir)) {
+      assertThat(stream.count()).isAtMost(4);
+    }
+  }
+
+  @Test
+  public void nemesis_multiProcessOsContention_realChildJvms() throws Exception {
+    java.nio.file.Path packDir = nioRoot.resolve(PackedActionCache.PACK_DIR_NAME);
+    Files.createDirectories(packDir);
+
+    String javaBin =
+        java.nio.file.Path.of(System.getProperty("java.home"), "bin", "java").toString();
+    String classpath = System.getProperty("java.class.path");
+
+    List<Process> procs = new ArrayList<>();
+    for (int p = 0; p < 3; p++) {
+      ProcessBuilder pb =
+          new ProcessBuilder(
+              javaBin,
+              "-Xmx256m",
+              "-cp",
+              classpath,
+              PackedActionCacheTest.class.getName(),
+              packDir.toString(),
+              Integer.toString(p));
+      pb.redirectErrorStream(true);
+      procs.add(pb.start());
+    }
+
+    StringBuilder combinedOut = new StringBuilder();
+    for (int p = 0; p < procs.size(); p++) {
+      Process proc = procs.get(p);
+      String out = new String(proc.getInputStream().readAllBytes(), UTF_8);
+      boolean exited = proc.waitFor(60, TimeUnit.SECONDS);
+      if (!exited) {
+        proc.destroyForcibly();
+      }
+      combinedOut.append("proc ").append(p).append(": ").append(out).append('\n');
+      assertThat(exited).isTrue();
+      assertThat(proc.exitValue()).isEqualTo(0);
+    }
+
+    // Verify all 4-file invariants and readable data after 3-JVM OS lock + compaction battle.
+    try (var stream = Files.list(packDir)) {
+      assertThat(stream.count()).isAtMost(4);
+    }
+    try (PackedActionCache verifier = new PackedActionCache(packDir)) {
+      int readable = 0;
+      for (int i = 0; i < 16; i++) {
+        String key = digestOf("mp-key-" + i).getHash();
+        byte[] val = verifier.get(key);
+        if (val != null) {
+          String s = new String(val, UTF_8);
+          assertThat(s).startsWith("mp-val-" + i + "-p");
+          readable++;
+        }
+      }
+      assertThat(readable).isGreaterThan(0);
+    }
+  }
+
+  @Test
+  public void nemesis_crashFaults_tornTailsCorruptHeadAndOrphanSweep() throws Exception {
+    java.nio.file.Path packDir = nioRoot.resolve(PackedActionCache.PACK_DIR_NAME);
+    String goodKey = digestOf("crash-good").getHash();
+    String badKey = digestOf("crash-bad").getHash();
+    try (PackedActionCache cache = new PackedActionCache(packDir)) {
+      cache.put(goodKey, "intact-value".getBytes(UTF_8));
+      cache.put(badKey, "will-be-corrupted".getBytes(UTF_8));
+    }
+
+    // 1. Simulate crashed Put (unindexed trailing bytes in dat) + torn partial idx tail.
+    Files.write(packDir.resolve("ac-1.dat"), "crashed-unindexed-tail".getBytes(UTF_8), StandardOpenOption.APPEND);
+    Files.write(packDir.resolve("ac-1.idx"), new byte[17], StandardOpenOption.APPEND);
+
+    // 2. Flip a byte inside badKey's payload in ac-1.dat.
+    java.nio.file.Path dat1 = packDir.resolve("ac-1.dat");
+    byte[] raw = Files.readAllBytes(dat1);
+    byte[] needle = "will-be-corrupted".getBytes(UTF_8);
+    int idx = indexOf(raw, needle);
+    assertThat(idx).isAtLeast(0);
+    raw[idx] ^= 0x5A;
+    Files.write(dat1, raw);
+
+    // 3. Plant leftover crashed compaction orphans and temp head file.
+    Files.writeString(packDir.resolve("ac-99.dat"), "orphan-dat", UTF_8);
+    Files.writeString(packDir.resolve("ac-99.idx"), "orphan-idx", UTF_8);
+    Files.writeString(packDir.resolve(".ac.head.crashed"), "orphan-head", UTF_8);
+
+    // Force compaction: intact entry survives, corrupted entry is dropped, orphans are swept,
+    // and generation advances past 99 (no generation reuse!).
+    PackedActionCache.compactDirectory(packDir, Optional.of(1024L * 1024L), Optional.of(Duration.ofDays(7)));
+    // Trigger rewrite explicitly via small budget after reading.
+    try (PackedActionCache reader = new PackedActionCache(packDir)) {
+      assertThat(reader.get(goodKey)).isEqualTo("intact-value".getBytes(UTF_8));
+      assertThat(reader.get(badKey)).isNull();
+    }
+
+    // Even if compaction skipped rewrite, orphan files must have been swept (<= 4 files total).
+    try (var stream = Files.list(packDir)) {
+      assertThat(stream.count()).isAtMost(4);
+    }
+
+    // 4. Corrupt ac.head and ensure next put recovers cleanly without reusing an active generation.
+    Files.writeString(packDir.resolve("ac.head"), "corrupt", UTF_8);
+    try (PackedActionCache recovery = new PackedActionCache(packDir)) {
+      String newKey = digestOf("after-head-corrupt").getHash();
+      recovery.put(newKey, "recovered".getBytes(UTF_8));
+      assertThat(recovery.get(newKey)).isEqualTo("recovered".getBytes(UTF_8));
+    }
+    try (var stream = Files.list(packDir)) {
+      assertThat(stream.count()).isAtMost(4);
+    }
+  }
+
+  /** Child-JVM entry point for {@link #nemesis_multiProcessOsContention_realChildJvms}. */
+  public static void main(String[] args) throws Exception {
+    java.nio.file.Path packDir = java.nio.file.Path.of(args[0]);
+    int procId = Integer.parseInt(args[1]);
+    try (PackedActionCache cache = new PackedActionCache(packDir, 0)) {
+      for (int iter = 0; iter < 120; iter++) {
+        int slot = (iter + procId * 3) % 16;
+        String key = digestOf("mp-key-" + slot).getHash();
+        String val = "mp-val-" + slot + "-p" + procId + "-i" + iter;
+        cache.put(key, val.getBytes(UTF_8));
+        byte[] got = cache.get(key);
+        if (got != null) {
+          String s = new String(got, UTF_8);
+          if (!s.startsWith("mp-val-" + slot + "-p")) {
+            throw new AssertionError("Corrupt/cross-key read: expected slot " + slot + ", got " + s);
+          }
+        }
+        if (iter % 25 == 0) {
+          PackedActionCache.compactDirectory(packDir, Optional.of(2048L), Optional.empty());
+        }
+      }
+    }
+  }
+
+  private static int indexOf(byte[] haystack, byte[] needle) {
+    outer:
+    for (int i = 0; i <= haystack.length - needle.length; i++) {
+      for (int j = 0; j < needle.length; j++) {
+        if (haystack[i + j] != needle[j]) {
+          continue outer;
+        }
+      }
+      return i;
+    }
+    return -1;
   }
 
   private static Digest digestOf(String s) {
