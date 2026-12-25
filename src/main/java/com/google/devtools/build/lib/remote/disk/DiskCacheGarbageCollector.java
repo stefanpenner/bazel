@@ -197,28 +197,42 @@ public final class DiskCacheGarbageCollector {
     EntryDeleter deleter = new EntryDeleter();
 
     List<Entry> allEntries = scanner.scan();
-    List<Entry> entriesToDelete = policy.getEntriesToDelete(allEntries);
+    List<Path> packDirs = scanner.getDiscoveredPackDirs();
 
+    // Reserve a proportional AC slice (up to 256 MiB) when ac_pack/ is present so CAS growth
+    // cannot starve ActionCache entries down to 0 bytes, while keeping total CAS + AC <= maxSize.
+    Optional<Long> acBudget = Optional.empty();
+    CollectionPolicy loosePolicy = policy;
+    if (!packDirs.isEmpty() && policy.maxSizeBytes().isPresent()) {
+      long limit = policy.maxSizeBytes().get();
+      long acReserve = Math.min(256L << 20, Math.max(1L, limit / 20));
+      long casLimit = Math.max(0L, limit - acReserve);
+      acBudget = Optional.of(Math.max(1L, acReserve / packDirs.size()));
+      loosePolicy = new CollectionPolicy(Optional.of(casLimit), policy.maxAge());
+    }
+
+    List<Entry> entriesToDelete = loosePolicy.getEntriesToDelete(allEntries);
+    long casEvictionCutoffMs = Long.MIN_VALUE;
     for (Entry entry : entriesToDelete) {
+      long entryMs = entry.mtime() / 1_000_000L;
+      if (entryMs > casEvictionCutoffMs) {
+        casEvictionCutoffMs = entryMs;
+      }
       deleter.delete(entry);
     }
 
     DeletionStats deletionStats = deleter.await();
 
     long totalLooseBytes = allEntries.stream().mapToLong(Entry::size).sum();
-    long remainingLooseBytes = Math.max(0L, totalLooseBytes - deletionStats.deletedBytes());
     long packTotalEntries = 0;
     long packDeletedEntries = 0;
     long packDeletedBytes = 0;
-    long remainingBudgetBytes =
-        policy.maxSizeBytes().map(limit -> Math.max(0L, limit - remainingLooseBytes)).orElse(-1L);
-    for (Path packDir : scanner.getDiscoveredPackDirs()) {
+    for (Path packDir : packDirs) {
       java.nio.file.Path nioAcPack = java.nio.file.Path.of(packDir.getPathString());
       if (Files.isDirectory(nioAcPack)) {
-        Optional<Long> acBudget =
-            policy.maxSizeBytes().isPresent() ? Optional.of(remainingBudgetBytes) : Optional.empty();
         PackedActionCache.CompactionStats packStats =
-            PackedActionCache.compactDirectory(nioAcPack, acBudget, policy.maxAge());
+            PackedActionCache.compactDirectory(
+                nioAcPack, acBudget, policy.maxAge(), casEvictionCutoffMs);
         packTotalEntries += packStats.totalEntries();
         packDeletedEntries += packStats.deletedEntries();
         packDeletedBytes += packStats.deletedBytes();

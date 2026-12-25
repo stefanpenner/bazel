@@ -391,6 +391,16 @@ final class PackedActionCache implements Closeable {
    */
   static CompactionStats compactDirectory(
       Path dir, Optional<Long> maxSizeBytes, Optional<Duration> maxAge) throws IOException {
+    return compactDirectory(dir, maxSizeBytes, maxAge, Long.MIN_VALUE);
+  }
+
+  /**
+   * Compacts {@code dir}, pruning overwritten records, entries older than {@code maxAge} or {@code
+   * minMtimeMs}, and oldest entries exceeding {@code maxSizeBytes}.
+   */
+  static CompactionStats compactDirectory(
+      Path dir, Optional<Long> maxSizeBytes, Optional<Duration> maxAge, long minMtimeMs)
+      throws IOException {
     if (!Files.isDirectory(dir)) {
       return new CompactionStats(0, 0, 0);
     }
@@ -423,7 +433,8 @@ final class PackedActionCache implements Closeable {
 
       long totalBefore = liveMap.size();
       long nowMs = System.currentTimeMillis();
-      long cutoffMs = maxAge.map(d -> nowMs - d.toMillis()).orElse(Long.MIN_VALUE);
+      long ageCutoffMs = maxAge.map(d -> nowMs - d.toMillis()).orElse(Long.MIN_VALUE);
+      long cutoffMs = Math.max(ageCutoffMs, minMtimeMs);
 
       record LiveItem(String key, IndexEntry entry, long approxBytes) {}
       List<LiveItem> survivors = new ArrayList<>(liveMap.size());

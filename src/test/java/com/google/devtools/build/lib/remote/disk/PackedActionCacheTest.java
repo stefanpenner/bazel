@@ -570,6 +570,46 @@ public final class PackedActionCacheTest {
     }
   }
 
+  @Test
+  public void regression_gcDoesNotStarveAcPackWhenCasExceedsMaxSize() throws Exception {
+    java.nio.file.Path packDir = nioRoot.resolve(PackedActionCache.PACK_DIR_NAME);
+    String hotKey = digestOf("hot-ac").getHash();
+    try (PackedActionCache cache = new PackedActionCache(packDir)) {
+      cache.put(hotKey, "hot-action-result".getBytes(UTF_8));
+    }
+
+    // Create CAS blobs exceeding the 100 KiB total cache limit (old 60 KiB + fresh 60 KiB = 120 KiB).
+    // Even under CAS size pressure, GC must reserve space for ac_pack/ so hot AC entries survive.
+    long oldNanos = (System.currentTimeMillis() - Duration.ofDays(2).toMillis()) * 1_000_000L;
+    Path oldCas = root.getRelative("cas/aa/oldblob");
+    oldCas.getParentDirectory().createDirectoryAndParents();
+    try (OutputStream out = oldCas.getOutputStream()) {
+      out.write(new byte[60 * 1024]);
+    }
+    oldCas.setLastModifiedTimeNanos(oldNanos);
+
+    Path freshCas = root.getRelative("cas/bb/freshblob");
+    freshCas.getParentDirectory().createDirectoryAndParents();
+    try (OutputStream out = freshCas.getOutputStream()) {
+      out.write(new byte[60 * 1024]);
+    }
+
+    var gc =
+        new DiskCacheGarbageCollector(
+            root,
+            MoreExecutors.listeningDecorator(Executors.newFixedThreadPool(1)),
+            new DiskCacheGarbageCollector.CollectionPolicy(
+                Optional.of(100L * 1024L), Optional.of(Duration.ofDays(7))));
+    gc.run();
+
+    // Old CAS blob evicted to fit limit; fresh CAS blob and hot AC entry both survive!
+    assertThat(oldCas.exists()).isFalse();
+    assertThat(freshCas.exists()).isTrue();
+    try (PackedActionCache reader = new PackedActionCache(packDir)) {
+      assertThat(reader.get(hotKey)).isEqualTo("hot-action-result".getBytes(UTF_8));
+    }
+  }
+
   /** Child-JVM entry point for {@link #nemesis_multiProcessOsContention_realChildJvms}. */
   public static void main(String[] args) throws Exception {
     java.nio.file.Path packDir = java.nio.file.Path.of(args[0]);
