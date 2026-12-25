@@ -32,6 +32,7 @@ import com.google.devtools.build.lib.remote.BazelOutputServiceProto.BatchStatReq
 import com.google.devtools.build.lib.remote.BazelOutputServiceProto.BatchStatResponse;
 import com.google.devtools.build.lib.remote.BazelOutputServiceProto.FinalizeArtifactsRequest;
 import com.google.devtools.build.lib.remote.BazelOutputServiceProto.FinalizeArtifactsResponse;
+import com.google.devtools.build.lib.remote.BazelOutputServiceProto.InitialOutputPathContents;
 import com.google.devtools.build.lib.remote.BazelOutputServiceProto.StageArtifactsRequest;
 import com.google.devtools.build.lib.remote.BazelOutputServiceProto.StageArtifactsResponse;
 import com.google.devtools.build.lib.remote.BazelOutputServiceProto.StartBuildRequest;
@@ -41,6 +42,7 @@ import com.google.devtools.build.lib.remote.RemoteExecutionService.ActionResultM
 import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystem;
+import com.google.devtools.build.lib.vfs.ModifiedFileSet;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.SyscallCache;
 import com.google.devtools.build.lib.vfs.XattrProvider;
@@ -76,12 +78,17 @@ public class BazelOutputServiceTest {
     private final List<FinalizeArtifactsRequest> finalizeRequests = new ArrayList<>();
     private final List<BatchStatRequest> batchStatRequests = new ArrayList<>();
     private final Map<String, Digest> batchStatFiles = new HashMap<>();
+    private InitialOutputPathContents initialContents;
 
     @Override
     public void startBuild(
         StartBuildRequest request, StreamObserver<StartBuildResponse> responseObserver) {
-      responseObserver.onNext(
-          StartBuildResponse.newBuilder().setOutputPathSuffix("suffix").build());
+      StartBuildResponse.Builder resp =
+          StartBuildResponse.newBuilder().setOutputPathSuffix("suffix");
+      if (initialContents != null) {
+        resp.setInitialOutputPathContents(initialContents);
+      }
+      responseObserver.onNext(resp.build());
       responseObserver.onCompleted();
     }
 
@@ -150,6 +157,10 @@ public class BazelOutputServiceTest {
     void putBatchStatFile(String relPath, Digest digest) {
       batchStatFiles.put(relPath, digest);
     }
+
+    void setInitialContents(InitialOutputPathContents contents) {
+      this.initialContents = contents;
+    }
   }
 
   private final FakeBazelOutputService fakeService = new FakeBazelOutputService();
@@ -164,6 +175,7 @@ public class BazelOutputServiceTest {
 
   @Before
   public void setUp() throws Exception {
+    BazelOutputService.clearXattrConfirmedPrefixesForTesting();
     server =
         InProcessServerBuilder.forName(SERVER_NAME)
             .addService(fakeService)
@@ -189,6 +201,11 @@ public class BazelOutputServiceTest {
   }
 
   private BazelOutputService createService(int maxOutboundMessageSize) throws Exception {
+    return createService(maxOutboundMessageSize, /* lastBuildId= */ null);
+  }
+
+  private BazelOutputService createService(int maxOutboundMessageSize, String lastBuildId)
+      throws Exception {
     ReferenceCountedChannel channel = mock(ReferenceCountedChannel.class);
     when(channel.withChannelBlocking(any()))
         .thenAnswer(
@@ -218,7 +235,7 @@ public class BazelOutputServiceTest {
             /* verboseFailures= */ false,
             retrier,
             channel,
-            /* lastBuildId= */ null);
+            lastBuildId);
     var unused =
         service.startBuild(
             UUID.randomUUID(), mock(EventHandler.class), /* finalizeActions= */ true);
@@ -408,5 +425,44 @@ public class BazelOutputServiceTest {
     byte[] got = provider.getFastDigest(outputPath.getRelative("bin/remote.o"));
     assertThat(got).isEqualTo(DigestUtil.toBinaryDigest(expected));
     assertThat(fakeService.getBatchStatRequests()).hasSize(1);
+  }
+
+  @Test
+  public void startBuild_cleanInitialContents_returnsNothingModified() throws Exception {
+    String prevBuildId = UUID.randomUUID().toString();
+    fakeService.setInitialContents(
+        InitialOutputPathContents.newBuilder().setBuildId(prevBuildId).build());
+    ReferenceCountedChannel channel = mock(ReferenceCountedChannel.class);
+    when(channel.withChannelBlocking(any()))
+        .thenAnswer(
+            invocation -> {
+              ReferenceCountedChannel.IOFunction<Channel, ?> formula = invocation.getArgument(0);
+              return formula.apply(inProcessChannel);
+            });
+    RemoteRetrier retrier = mock(RemoteRetrier.class);
+    when(retrier.execute(any()))
+        .thenAnswer(
+            invocation -> {
+              Retrier.RetryableCallable<?, ?> callable = invocation.getArgument(0);
+              return callable.call();
+            });
+    BazelOutputService service =
+        new BazelOutputService(
+            outputBase,
+            () -> execRoot,
+            () -> outputPath,
+            digestUtil,
+            "cache",
+            "instance",
+            "/prefix",
+            10000,
+            false,
+            retrier,
+            channel,
+            prevBuildId);
+
+    ModifiedFileSet modified =
+        service.startBuild(UUID.randomUUID(), mock(EventHandler.class), true);
+    assertThat(modified).isEqualTo(ModifiedFileSet.NOTHING_MODIFIED);
   }
 }

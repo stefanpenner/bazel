@@ -16,6 +16,7 @@ package com.google.devtools.build.lib.skyframe.serialization.analysis;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.google.common.collect.ImmutableSet;
+import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.actions.ActionAnalysisMetadata;
 import com.google.devtools.build.lib.actions.ActionExecutionMetadata;
 import com.google.devtools.build.lib.actions.Artifact;
@@ -96,6 +97,8 @@ import javax.annotation.Nullable;
  * </ul>
  */
 final class LocalSkycacheRdepsWriter {
+
+  private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
 
   private static final byte[] TGR1_MAGIC = new byte[] {'T', 'G', 'R', '1'};
   private static final int TGR1_VERSION = 1;
@@ -213,6 +216,7 @@ final class LocalSkycacheRdepsWriter {
       String flagsHash,
       boolean workspaceComplete)
       throws InterruptedException {
+    long t0 = System.nanoTime();
     // 1. Collect ALL RuleConfiguredTargetValues (across all configs/transitions, e.g. wasm32/exec),
     //    AspectValues (so aspect-generated actions never break artifact chains), and external
     //    bridge actions (so main -> external -> main chains never break).
@@ -487,6 +491,7 @@ final class LocalSkycacheRdepsWriter {
     }
 
     // 2. Invert Actions + NestedSet<Artifact> DAG in O(unique NestedSet nodes + actions).
+    long tCollectEnd = System.nanoTime();
     Map<String, Integer> pathToArtId = new HashMap<>(16384);
     List<String> artPaths = new ArrayList<>(16384);
     List<Boolean> artIsTree = new ArrayList<>(16384);
@@ -590,6 +595,7 @@ final class LocalSkycacheRdepsWriter {
 
     // 3. Extract Layer 2 (FileDeps: BUILD / .bzl), Layer 3 (ListingDeps: glob() dirs), and
     //    Starlark-only external repo FileKeys directly from FileOpNodeMemoizingLookup in O(V + E).
+    long tActionsEnd = System.nanoTime();
     TreeMap<String, TreeSet<Integer>> fileDepPkgs = new TreeMap<>();
     TreeMap<String, TreeSet<Integer>> fileDepTargets = new TreeMap<>();
     TreeMap<String, TreeSet<Integer>> listingDirPkgs = new TreeMap<>();
@@ -748,6 +754,7 @@ final class LocalSkycacheRdepsWriter {
 
     // 4. Compute Layer 4 ExtRepos (`external/<repo>/...` & `bazel-out/.../external/<repo>/...`)
     //    and C++ IncludeRoots (walking BOTH active AND declared depsets).
+    long tFileOpsEnd = System.nanoTime();
     TreeMap<String, List<Integer>> extRepoArtSeeds = new TreeMap<>();
     TreeMap<String, List<Integer>> incRootArtSeeds = new TreeMap<>();
     for (int aid = 0; aid < artPaths.size(); aid++) {
@@ -813,30 +820,47 @@ final class LocalSkycacheRdepsWriter {
       featureFlags |= FEAT_WORKSPACE_COMPLETE;
     }
 
-    return encodeTgr1(
-        featureFlags,
-        Instant.now().getEpochSecond(),
-        baselineSha,
-        flagsHash,
-        packages,
-        targets,
-        suiteDirectMembers,
-        candidateForwardingRdeps,
-        artPaths,
-        artIsTree,
+    long tIncEnd = System.nanoTime();
+    byte[] encoded =
+        encodeTgr1(
+            featureFlags,
+            Instant.now().getEpochSecond(),
+            baselineSha,
+            flagsHash,
+            packages,
+            targets,
+            suiteDirectMembers,
+            candidateForwardingRdeps,
+            artPaths,
+            artIsTree,
+            depSetCount,
+            artToDsAdj,
+            dsToParentsAdj,
+            dsToActionsAdj,
+            declaredDsToActionsAdj,
+            actions,
+            fileDepPkgs,
+            fileDepTargets,
+            listingDirPkgs,
+            listingDirTargets,
+            extRepoArtSeeds,
+            extRepoFileOpTargets,
+            includeRootTargets);
+    long tEnd = System.nanoTime();
+    logger.atInfo().log(
+        "SKR1 phases: collect=%dms actions=%dms fileOps=%dms incRoots=%dms encodeTgr1=%dms"
+            + " (targets=%d actions=%d arts=%d depsets=%d bytes=%d)",
+        (tCollectEnd - t0) / 1_000_000L,
+        (tActionsEnd - tCollectEnd) / 1_000_000L,
+        (tFileOpsEnd - tActionsEnd) / 1_000_000L,
+        (tIncEnd - tFileOpsEnd) / 1_000_000L,
+        (tEnd - tIncEnd) / 1_000_000L,
+        targets.size(),
+        actions.size(),
+        artPaths.size(),
         depSetCount,
-        artToDsAdj,
-        dsToParentsAdj,
-        dsToActionsAdj,
-        declaredDsToActionsAdj,
-        actions,
-        fileDepPkgs,
-        fileDepTargets,
-        listingDirPkgs,
-        listingDirTargets,
-        extRepoArtSeeds,
-        extRepoFileOpTargets,
-        includeRootTargets);
+        encoded.length);
+    return encoded;
   }
 
   /** P0-7: Extracts both explicit `tests` and implicit `$implicit_tests` suite members. */

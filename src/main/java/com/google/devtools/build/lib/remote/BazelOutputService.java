@@ -71,7 +71,9 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
@@ -81,6 +83,13 @@ import javax.annotation.Nullable;
 public class BazelOutputService implements OutputService {
 
   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
+
+  /** Output path prefixes already confirmed to serve fast digest xattrs on this server. */
+  private static final Set<PathFragment> XATTR_CONFIRMED_PREFIXES = ConcurrentHashMap.newKeySet();
+
+  static void clearXattrConfirmedPrefixesForTesting() {
+    XATTR_CONFIRMED_PREFIXES.clear();
+  }
 
   private final String outputBaseId;
   private final Supplier<Path> execRootSupplier;
@@ -99,12 +108,14 @@ public class BazelOutputService implements OutputService {
 
   @Nullable private String buildId;
   @Nullable private PathFragment outputPathTarget;
+  @Nullable private PathFragment activeOutputPathPrefix;
   private final AtomicBoolean xattrObservedForOutputPath = new AtomicBoolean(false);
   private final AtomicLong xattrFastDigestHits = new AtomicLong();
   private final AtomicLong xattrNullShortCircuits = new AtomicLong();
   private final AtomicLong batchStatFallbackCalls = new AtomicLong();
   private final AtomicLong batchStatBatchCalls = new AtomicLong();
   private final AtomicLong batchStatNanos = new AtomicLong();
+  private boolean cleanStartBuild;
 
   public BazelOutputService(
       Path outputBase,
@@ -268,6 +279,10 @@ public class BazelOutputService implements OutputService {
 
     checkState(outputPathTarget == null, "outputPathTarget must be null");
     outputPathTarget = constructOutputPathTarget(outputPathPrefix, response);
+    activeOutputPathPrefix = outputPathPrefix.isEmpty() ? null : outputPathPrefix;
+    if (activeOutputPathPrefix != null && XATTR_CONFIRMED_PREFIXES.contains(activeOutputPathPrefix)) {
+      xattrObservedForOutputPath.set(true);
+    }
     prepareOutputPath(outputPath, outputPathTarget);
 
     if (finalizeActions && response.hasInitialOutputPathContents()) {
@@ -275,8 +290,10 @@ public class BazelOutputService implements OutputService {
       if (!initialOutputPathContents.getBuildId().equals(lastBuildId)) {
         return ModifiedFileSet.EVERYTHING_DELETED;
       }
-
-      // TODO(chiwang): Handle StartBuildResponse.initial_output_path_contents
+      if (initialOutputPathContents.getModifiedPathPrefixesList().isEmpty()) {
+        cleanStartBuild = true;
+        return ModifiedFileSet.NOTHING_MODIFIED;
+      }
     }
 
     return ModifiedFileSet.EVERYTHING_MODIFIED;
@@ -405,14 +422,16 @@ public class BazelOutputService implements OutputService {
       long bsFallback = batchStatFallbackCalls.get();
       long bsBatch = batchStatBatchCalls.get();
       long bsNs = batchStatNanos.get();
-      if (xHits + xNulls + bsFallback + bsBatch > 0) {
+      if (xHits + xNulls + bsFallback + bsBatch > 0 || cleanStartBuild) {
         logger.atInfo().log(
-            "BazelOutputService[build=%s]: xattr_hits=%d xattr_null_skip=%d"
+            "BazelOutputService[build=%s clean_start=%s]: xattr_hits=%d xattr_null_skip=%d"
                 + " batchstat_fallback=%d batchstat_batch=%d batchstat_ms=%.2f",
-            this.buildId, xHits, xNulls, bsFallback, bsBatch, bsNs / 1e6);
+            this.buildId, cleanStartBuild, xHits, xNulls, bsFallback, bsBatch, bsNs / 1e6);
       }
       this.buildId = null;
       this.outputPathTarget = null;
+      this.activeOutputPathPrefix = null;
+      this.cleanStartBuild = false;
     }
   }
 
@@ -823,7 +842,10 @@ public class BazelOutputService implements OutputService {
         try {
           byte[] fastDigest = super.getFastDigest(path);
           if (fastDigest != null) {
-            xattrObservedForOutputPath.set(true);
+            if (xattrObservedForOutputPath.compareAndSet(false, true)
+                && activeOutputPathPrefix != null) {
+              XATTR_CONFIRMED_PREFIXES.add(activeOutputPathPrefix);
+            }
             xattrFastDigestHits.incrementAndGet();
             return fastDigest;
           }
