@@ -15,6 +15,7 @@ package com.google.devtools.build.lib.remote.disk;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
+import com.google.common.flogger.GoogleLogger;
 import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -36,6 +37,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.zip.CRC32;
 import javax.annotation.Nullable;
@@ -61,6 +64,8 @@ import javax.annotation.Nullable;
  */
 final class PackedActionCache implements Closeable {
 
+  private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
+
   static final String PACK_DIR_NAME = "ac_pack";
 
   private static final int HEAD_MAGIC = 0x41435032; // "ACP2" (128B page-aligned idx)
@@ -81,11 +86,53 @@ final class PackedActionCache implements Closeable {
 
   record CompactionStats(long totalEntries, long deletedEntries, long deletedBytes) {}
 
+  record StatsSnapshot(
+      long currentGen,
+      int indexEntries,
+      long hits,
+      long misses,
+      long puts,
+      long putIfAbsentWrites,
+      long putIfAbsentSkips,
+      long touches,
+      long genReloads,
+      long crcRejects,
+      long tornTailTruncations,
+      long openRaceRetries,
+      long retryExhaustions,
+      long touchErrors,
+      long getNanosTotal,
+      long getNanosMax,
+      long putNanosTotal,
+      long putNanosMax,
+      long lockWaitNanosTotal,
+      long lockWaitNanosMax) {}
+
   private final Path dir;
   private final Path headPath;
   private final Path lockPath;
   private final ReentrantLock jvmLock;
   private final long touchIntervalMs;
+
+  // Golden-4 observability counters (latency, traffic, errors, saturation).
+  private final LongAdder hits = new LongAdder();
+  private final LongAdder misses = new LongAdder();
+  private final LongAdder puts = new LongAdder();
+  private final LongAdder putIfAbsentWrites = new LongAdder();
+  private final LongAdder putIfAbsentSkips = new LongAdder();
+  private final LongAdder touches = new LongAdder();
+  private final LongAdder genReloads = new LongAdder();
+  private final LongAdder crcRejects = new LongAdder();
+  private final LongAdder tornTailTruncations = new LongAdder();
+  private final LongAdder openRaceRetries = new LongAdder();
+  private final LongAdder retryExhaustions = new LongAdder();
+  private final LongAdder touchErrors = new LongAdder();
+  private final LongAdder getNanosTotal = new LongAdder();
+  private final AtomicLong getNanosMax = new AtomicLong();
+  private final LongAdder putNanosTotal = new LongAdder();
+  private final AtomicLong putNanosMax = new AtomicLong();
+  private final LongAdder lockWaitNanosTotal = new LongAdder();
+  private final AtomicLong lockWaitNanosMax = new AtomicLong();
 
   // Synchronizes reader channel reopening and incremental index catch-up within this instance.
   private final Object readerMonitor = new Object();
@@ -118,43 +165,57 @@ final class PackedActionCache implements Closeable {
     if (!supportsKey(hash) || closed) {
       return null;
     }
-    for (int attempt = 0; attempt < 4; attempt++) {
-      FileChannel datCh;
-      long gen = -1;
-      IndexEntry entry;
-      try {
-        synchronized (readerMonitor) {
-          if (closed) {
-            return null;
+    long t0 = System.nanoTime();
+    try {
+      for (int attempt = 0; attempt < 4; attempt++) {
+        FileChannel datCh;
+        long gen = -1;
+        IndexEntry entry;
+        try {
+          synchronized (readerMonitor) {
+            if (closed) {
+              return null;
+            }
+            ensureReaderUpToDateLocked();
+            if (datReadChannel == null || currentGen <= 0) {
+              misses.increment();
+              return null;
+            }
+            gen = currentGen;
+            entry = index.get(hash);
+            if (entry == null) {
+              misses.increment();
+              return null;
+            }
+            datCh = datReadChannel;
           }
-          ensureReaderUpToDateLocked();
-          if (datReadChannel == null || currentGen <= 0) {
-            return null;
-          }
-          gen = currentGen;
-          entry = index.get(hash);
-          if (entry == null) {
-            return null;
-          }
-          datCh = datReadChannel;
-        }
 
-        byte[] val = readAndVerifyRecord(datCh, hash, entry.dataOffset(), entry.valLen());
-        if (val != null) {
-          long nowMs = System.currentTimeMillis();
-          if (touchIntervalMs >= 0 && nowMs - entry.mtimeMs() >= touchIntervalMs) {
-            tryTouch(hash, gen, entry, nowMs);
+          byte[] val = readAndVerifyRecord(datCh, hash, entry.dataOffset(), entry.valLen());
+          if (val != null) {
+            hits.increment();
+            long nowMs = System.currentTimeMillis();
+            if (touchIntervalMs >= 0 && nowMs - entry.mtimeMs() >= touchIntervalMs) {
+              tryTouch(hash, gen, entry, nowMs);
+            }
+            return val;
           }
-          return val;
+          crcRejects.increment();
+        } catch (ClosedChannelException | NoSuchFileException e) {
+          // Concurrent compaction unlinked the generation mid-open or mid-read; reload and retry.
+          openRaceRetries.increment();
         }
-      } catch (ClosedChannelException | NoSuchFileException e) {
-        // Concurrent compaction unlinked the generation mid-open or mid-read; reload and retry.
+        if (gen > 0) {
+          invalidateReader(gen);
+        }
       }
-      if (gen > 0) {
-        invalidateReader(gen);
-      }
+      retryExhaustions.increment();
+      misses.increment();
+      return null;
+    } finally {
+      long elapsed = System.nanoTime() - t0;
+      getNanosTotal.add(elapsed);
+      recordMax(getNanosMax, elapsed);
     }
-    return null;
   }
 
   void put(String hash, byte[] value) throws IOException {
@@ -176,10 +237,15 @@ final class PackedActionCache implements Closeable {
       throw new IllegalArgumentException(
           "Unsupported packed AC entry size: keyLen=" + keyBytes.length + ", valLen=" + value.length);
     }
+    long t0 = System.nanoTime();
     long nowMs = System.currentTimeMillis();
     jvmLock.lock();
     try (FileChannel lockCh = openLockChannel();
         FileLock ignored = lockCh.lock()) {
+      long lockWait = System.nanoTime() - t0;
+      lockWaitNanosTotal.add(lockWait);
+      recordMax(lockWaitNanosMax, lockWait);
+
       long gen = readHeadGeneration();
       if (gen <= 0) {
         gen = maxExistingGeneration(dir) + 1;
@@ -191,6 +257,7 @@ final class PackedActionCache implements Closeable {
       Path datPath = datPath(gen);
       Path idxPath = idxPath(gen);
       if (onlyIfAbsent && hasKeyInGeneration(gen, idxPath, hash)) {
+        putIfAbsentSkips.increment();
         return false;
       }
 
@@ -202,16 +269,27 @@ final class PackedActionCache implements Closeable {
         ByteBuffer recBuf = encodeRecord(keyBytes, value, nowMs);
         writeFully(datCh, recBuf);
       }
-      appendAlignedIndexEntry(idxPath, encodeIndexEntry(keyBytes, dataOffset, value.length, nowMs));
+      if (appendAlignedIndexEntry(
+          idxPath, encodeIndexEntry(keyBytes, dataOffset, value.length, nowMs))) {
+        tornTailTruncations.increment();
+      }
 
       synchronized (readerMonitor) {
         if (currentGen == gen) {
           index.put(hash, new IndexEntry(dataOffset, value.length, nowMs));
         }
       }
+      if (onlyIfAbsent) {
+        putIfAbsentWrites.increment();
+      } else {
+        puts.increment();
+      }
       return true;
     } finally {
       jvmLock.unlock();
+      long elapsed = System.nanoTime() - t0;
+      putNanosTotal.add(elapsed);
+      recordMax(putNanosMax, elapsed);
     }
   }
 
@@ -262,9 +340,12 @@ final class PackedActionCache implements Closeable {
         }
       }
       byte[] keyBytes = hash.getBytes(UTF_8);
-      appendAlignedIndexEntry(
+      if (appendAlignedIndexEntry(
           idxPath(expectedGen),
-          encodeIndexEntry(keyBytes, entry.dataOffset(), entry.valLen(), nowMs));
+          encodeIndexEntry(keyBytes, entry.dataOffset(), entry.valLen(), nowMs))) {
+        tornTailTruncations.increment();
+      }
+      touches.increment();
       synchronized (readerMonitor) {
         if (currentGen == expectedGen) {
           IndexEntry cur = index.get(hash);
@@ -275,6 +356,7 @@ final class PackedActionCache implements Closeable {
       }
     } catch (IOException ignored) {
       // Touch is best-effort LRU refresh; never fail a cache hit because of it.
+      touchErrors.increment();
     } finally {
       jvmLock.unlock();
     }
@@ -283,18 +365,24 @@ final class PackedActionCache implements Closeable {
   /**
    * Truncates any unaligned torn tail on {@code idxPath} before writing a page-aligned 128-byte
    * index entry so crashes during index writes can never misalign subsequent entries.
+   *
+   * @return {@code true} if an unaligned torn tail was truncated.
    */
-  private static void appendAlignedIndexEntry(Path idxPath, ByteBuffer idxBuf) throws IOException {
+  private static boolean appendAlignedIndexEntry(Path idxPath, ByteBuffer idxBuf)
+      throws IOException {
+    boolean truncated = false;
     try (FileChannel idxCh =
         FileChannel.open(idxPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
       long size = idxCh.size();
       long alignedEnd = size - (size % IDX_ENTRY_BYTES);
       if (size != alignedEnd) {
         idxCh.truncate(alignedEnd);
+        truncated = true;
       }
       idxCh.position(alignedEnd);
       writeFully(idxCh, idxBuf);
     }
+    return truncated;
   }
 
   /**
@@ -311,11 +399,13 @@ final class PackedActionCache implements Closeable {
     Path headPath = realDir.resolve("ac.head");
     Path lockPath = realDir.resolve("ac.lock");
 
+    long tCompactStart = System.nanoTime();
     jvmLock.lock();
     try (FileChannel lockCh =
             FileChannel.open(
                 lockPath, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
         FileLock ignored = lockCh.lock()) {
+      long lockWaitNs = System.nanoTime() - tCompactStart;
       long oldGen = readHeadGeneration(headPath);
       if (oldGen <= 0) {
         return new CompactionStats(0, 0, 0);
@@ -413,7 +503,22 @@ final class PackedActionCache implements Closeable {
       }
 
       writeHeadAtomic(realDir, headPath, newGen);
+      long newDatSize = Files.size(newDatPath);
       sweepOrphanGenerations(realDir, newGen);
+      double elapsedMs = (System.nanoTime() - tCompactStart) / 1_000_000.0;
+      double lockWaitMs = lockWaitNs / 1_000_000.0;
+      logger.atInfo().log(
+          "PackedActionCache compact[%s]: gen=%d->%d kept=%d deleted=%d dat=%.1fMiB->%.1fMiB"
+              + " lock_wait=%.2fms elapsed=%.2fms",
+          realDir,
+          oldGen,
+          newGen,
+          totalBefore - deletedEntries,
+          deletedEntries,
+          oldDatSize / (1024.0 * 1024.0),
+          newDatSize / (1024.0 * 1024.0),
+          lockWaitMs,
+          elapsedMs);
       return new CompactionStats(totalBefore, deletedEntries, deletedBytes);
     } finally {
       jvmLock.unlock();
@@ -450,6 +555,7 @@ final class PackedActionCache implements Closeable {
       datReadChannel = newDat;
       idxReadChannel = newIdx;
       currentGen = headGen;
+      genReloads.increment();
     }
     long idxSize = idxReadChannel.size();
     if (idxSize >= indexedBytes + IDX_ENTRY_BYTES) {
@@ -486,12 +592,89 @@ final class PackedActionCache implements Closeable {
     }
   }
 
+  StatsSnapshot snapshotStats() {
+    long gen;
+    int entries;
+    synchronized (readerMonitor) {
+      gen = currentGen;
+      entries = index.size();
+    }
+    return new StatsSnapshot(
+        gen,
+        entries,
+        hits.sum(),
+        misses.sum(),
+        puts.sum(),
+        putIfAbsentWrites.sum(),
+        putIfAbsentSkips.sum(),
+        touches.sum(),
+        genReloads.sum(),
+        crcRejects.sum(),
+        tornTailTruncations.sum(),
+        openRaceRetries.sum(),
+        retryExhaustions.sum(),
+        touchErrors.sum(),
+        getNanosTotal.sum(),
+        getNanosMax.get(),
+        putNanosTotal.sum(),
+        putNanosMax.get(),
+        lockWaitNanosTotal.sum(),
+        lockWaitNanosMax.get());
+  }
+
+  private static void recordMax(AtomicLong maxField, long candidate) {
+    long cur;
+    do {
+      cur = maxField.get();
+      if (candidate <= cur) {
+        return;
+      }
+    } while (!maxField.compareAndSet(cur, candidate));
+  }
+
   @Override
   public void close() {
+    StatsSnapshot snap = snapshotStats();
     closed = true;
     synchronized (readerMonitor) {
       closeReaderChannelsLocked();
       index.clear();
+    }
+    long totalOps = snap.hits() + snap.misses() + snap.puts() + snap.putIfAbsentWrites();
+    if (totalOps > 0) {
+      long getCount = Math.max(1L, snap.hits() + snap.misses());
+      long putCount = Math.max(1L, snap.puts() + snap.putIfAbsentWrites() + snap.putIfAbsentSkips());
+      String msg =
+          String.format(
+              "PackedActionCache[gen=%d entries=%d]: hits=%d misses=%d puts=%d"
+                  + " promote_ok=%d promote_skip=%d touches=%d reloads=%d"
+                  + " | get_avg=%.3fms get_max=%.3fms put_avg=%.3fms put_max=%.3fms"
+                  + " lock_wait_max=%.3fms"
+                  + " | crc_rej=%d torn_trunc=%d retries=%d exhausted=%d touch_err=%d",
+              snap.currentGen(),
+              snap.indexEntries(),
+              snap.hits(),
+              snap.misses(),
+              snap.puts(),
+              snap.putIfAbsentWrites(),
+              snap.putIfAbsentSkips(),
+              snap.touches(),
+              snap.genReloads(),
+              (snap.getNanosTotal() / (double) getCount) / 1_000_000.0,
+              snap.getNanosMax() / 1_000_000.0,
+              (snap.putNanosTotal() / (double) putCount) / 1_000_000.0,
+              snap.putNanosMax() / 1_000_000.0,
+              snap.lockWaitNanosMax() / 1_000_000.0,
+              snap.crcRejects(),
+              snap.tornTailTruncations(),
+              snap.openRaceRetries(),
+              snap.retryExhaustions(),
+              snap.touchErrors());
+      if (snap.crcRejects() > 0 || snap.tornTailTruncations() > 0 || snap.retryExhaustions() > 0) {
+        logger.atWarning().log("%s", msg);
+      } else {
+        logger.atInfo().log("%s", msg);
+      }
     }
   }
 

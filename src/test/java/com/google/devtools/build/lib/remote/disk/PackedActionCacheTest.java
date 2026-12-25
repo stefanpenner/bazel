@@ -520,6 +520,56 @@ public final class PackedActionCacheTest {
     }
   }
 
+  @Test
+  public void telemetry_tracksGoldenFourCountersAndAnomalies() throws Exception {
+    java.nio.file.Path packDir = nioRoot.resolve(PackedActionCache.PACK_DIR_NAME);
+    String k1 = digestOf("g4-k1").getHash();
+    String k2 = digestOf("g4-k2").getHash();
+    String kMiss = digestOf("g4-miss").getHash();
+
+    try (PackedActionCache cache = new PackedActionCache(packDir, 0)) {
+      assertThat(cache.get(kMiss)).isNull();
+      cache.put(k1, "val1".getBytes(UTF_8));
+      assertThat(cache.get(k1)).isEqualTo("val1".getBytes(UTF_8));
+      assertThat(cache.putIfAbsent(k1, "ignored".getBytes(UTF_8))).isFalse();
+      assertThat(cache.putIfAbsent(k2, "promoted".getBytes(UTF_8))).isTrue();
+
+      // Inject an unaligned torn tail and verify put() increments tornTailTruncations.
+      Files.write(packDir.resolve("ac-1.idx"), new byte[13], StandardOpenOption.APPEND);
+      cache.put(k2, "val2".getBytes(UTF_8));
+
+      // Corrupt k1's payload byte in ac-1.dat and verify get() increments crcRejects.
+      java.nio.file.Path dat1 = packDir.resolve("ac-1.dat");
+      byte[] raw = Files.readAllBytes(dat1);
+      int pos = indexOf(raw, "val1".getBytes(UTF_8));
+      assertThat(pos).isAtLeast(0);
+      raw[pos] ^= 0xFF;
+      Files.write(dat1, raw);
+      assertThat(cache.get(k1)).isNull();
+      // Subsequent read of intact k2 reloads gen=1 cleanly after k1's CRC rejection.
+      assertThat(cache.get(k2)).isEqualTo("val2".getBytes(UTF_8));
+
+      PackedActionCache.StatsSnapshot snap = cache.snapshotStats();
+      assertThat(snap.currentGen()).isEqualTo(1L);
+      assertThat(snap.indexEntries()).isAtLeast(2);
+      assertThat(snap.hits()).isEqualTo(2L);
+      assertThat(snap.misses()).isEqualTo(2L);
+      assertThat(snap.puts()).isEqualTo(2L);
+      assertThat(snap.putIfAbsentWrites()).isEqualTo(1L);
+      assertThat(snap.putIfAbsentSkips()).isEqualTo(1L);
+      assertThat(snap.touches()).isEqualTo(2L);
+      assertThat(snap.tornTailTruncations()).isEqualTo(1L);
+      assertThat(snap.crcRejects()).isAtLeast(1L);
+      assertThat(snap.retryExhaustions()).isEqualTo(1L);
+      assertThat(snap.getNanosMax()).isGreaterThan(0L);
+      assertThat(snap.putNanosMax()).isGreaterThan(0L);
+    }
+
+    try (var stream = Files.list(packDir)) {
+      assertThat(stream.count()).isAtMost(4);
+    }
+  }
+
   /** Child-JVM entry point for {@link #nemesis_multiProcessOsContention_realChildJvms}. */
   public static void main(String[] args) throws Exception {
     java.nio.file.Path packDir = java.nio.file.Path.of(args[0]);
