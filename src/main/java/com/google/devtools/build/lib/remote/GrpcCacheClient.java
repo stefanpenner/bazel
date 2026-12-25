@@ -481,7 +481,10 @@ public class GrpcCacheClient extends RemoteCacheClient implements MissingDigests
               }
             }
           } catch (Throwable t) {
-            Throwable cause = t instanceof java.util.concurrent.ExecutionException ? t.getCause() : t;
+            Throwable cause =
+                (t instanceof java.util.concurrent.ExecutionException && t.getCause() != null)
+                    ? t.getCause()
+                    : t;
             for (PendingFindMissingCall caller : callers) {
               caller.future().setException(cause);
             }

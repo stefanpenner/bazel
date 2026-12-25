@@ -84,11 +84,11 @@ public class BazelOutputService implements OutputService {
 
   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
 
-  /** Output path prefixes already confirmed to serve fast digest xattrs on this server. */
-  private static final Set<PathFragment> XATTR_CONFIRMED_PREFIXES = ConcurrentHashMap.newKeySet();
+  /** Output path targets (mount/view-scoped) already confirmed to serve fast digest xattrs. */
+  private static final Set<PathFragment> XATTR_CONFIRMED_TARGETS = ConcurrentHashMap.newKeySet();
 
   static void clearXattrConfirmedPrefixesForTesting() {
-    XATTR_CONFIRMED_PREFIXES.clear();
+    XATTR_CONFIRMED_TARGETS.clear();
   }
 
   private final String outputBaseId;
@@ -108,7 +108,6 @@ public class BazelOutputService implements OutputService {
 
   @Nullable private String buildId;
   @Nullable private PathFragment outputPathTarget;
-  @Nullable private PathFragment activeOutputPathPrefix;
   private final AtomicBoolean xattrObservedForOutputPath = new AtomicBoolean(false);
   private final AtomicLong xattrFastDigestHits = new AtomicLong();
   private final AtomicLong xattrNullShortCircuits = new AtomicLong();
@@ -279,10 +278,7 @@ public class BazelOutputService implements OutputService {
 
     checkState(outputPathTarget == null, "outputPathTarget must be null");
     outputPathTarget = constructOutputPathTarget(outputPathPrefix, response);
-    activeOutputPathPrefix = outputPathPrefix.isEmpty() ? null : outputPathPrefix;
-    if (activeOutputPathPrefix != null && XATTR_CONFIRMED_PREFIXES.contains(activeOutputPathPrefix)) {
-      xattrObservedForOutputPath.set(true);
-    }
+    xattrObservedForOutputPath.set(XATTR_CONFIRMED_TARGETS.contains(outputPathTarget));
     prepareOutputPath(outputPath, outputPathTarget);
 
     if (finalizeActions && response.hasInitialOutputPathContents()) {
@@ -430,7 +426,7 @@ public class BazelOutputService implements OutputService {
       }
       this.buildId = null;
       this.outputPathTarget = null;
-      this.activeOutputPathPrefix = null;
+      this.xattrObservedForOutputPath.set(false);
       this.cleanStartBuild = false;
     }
   }
@@ -842,9 +838,8 @@ public class BazelOutputService implements OutputService {
         try {
           byte[] fastDigest = super.getFastDigest(path);
           if (fastDigest != null) {
-            if (xattrObservedForOutputPath.compareAndSet(false, true)
-                && activeOutputPathPrefix != null) {
-              XATTR_CONFIRMED_PREFIXES.add(activeOutputPathPrefix);
+            if (xattrObservedForOutputPath.compareAndSet(false, true)) {
+              XATTR_CONFIRMED_TARGETS.add(outputPathTarget);
             }
             xattrFastDigestHits.incrementAndGet();
             return fastDigest;
